@@ -4,7 +4,7 @@ Tags: statistics, stats, analytics, site stats, visitor tracking
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 7.4
-Stable tag: 1.1.6
+Stable tag: 1.1.8
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -12,7 +12,7 @@ Simple to use, cookieless website visitor tracking and traffic sources with huma
 
 == Description ==
 
-DevDome Analytics is a cookieless Google Analytics alternative for WordPress: website statistics and site stats without cookies or a cookie banner, with human and bot traffic reported separately. Review visitors, page views, sessions, traffic sources and visitor tracking over time, and see live visitors as an aggregate count. Key metrics appear inside WordPress, while full reports are available on the hosted DevDome Analytics service. A free DevDome account is required.
+DevDome Analytics is a cookieless Google Analytics alternative for WordPress: website statistics and site stats without cookies, with human and bot traffic reported separately. Nothing is stored on visitors' devices by default, which in many countries lets analytics run without a consent banner; check the rules that apply to your site. Review visitors, page views, sessions, traffic sources and visitor tracking over time, and see live visitors as an aggregate count. Key metrics appear inside WordPress, while full reports are available on the hosted DevDome Analytics service. A free DevDome account is required.
 
 General website tracking uses cookieless analytics on new installations, with Track Returning Visitors off by default. You can switch this setting on to recognize returning visitors across days. With the setting off, identifiers used to track outbound clicks stay in memory for the current page. Outbound click tracking can also be disabled independently.
 
@@ -66,7 +66,7 @@ General website analytics are cookieless on new installations. Track Returning V
 
 Outbound click tracking can use random visitor and session identifiers when someone clicks an external link. With returning-visitor tracking off, those identifiers stay in memory for the current page. Outbound tracking can be disabled independently.
 
-First-Party Delivery is available on supported DevDome plans. When enabled, the analytics script is served from your own domain and events are relayed through your WordPress server using randomized paths specific to your site.
+First-Party Delivery is included with every connected DevDome account and is switched on when a site connects (you can switch it off in Settings). When enabled, the analytics script is served from your own domain and events are relayed through your WordPress server using randomized paths specific to your site.
 
 This can reduce data loss caused by browser extensions and ad blockers that target known third-party analytics domains. No tracking method guarantees detection of every visit.
 
@@ -127,7 +127,7 @@ Loaded in your visitors' browsers on public pages, once the site is connected an
 Reached four ways:
 
 1. From the visitor's browser, by the tracking script above. While Track Clicks is on, a site search also sends the search words typed into your site's search form (up to 200 characters). Each event carries: your Site ID (this site's domain), your DevDome Account ID, the page URL and path, the page title, the referring URL, browser, operating system, device type, user agent, browser language, screen size, time zone, country, the target URL of a click (for a link on your own site, without its query string), whether the browser reports itself as automated, the bundled bot detector's verdict, whether the referrer was an AI assistant (only while Track AI Referrals is on), and a visitor ID and session ID only when the browser is storing them (see the FAQ on what is stored). The browser contacts the service directly, so its IP address is visible to it, as with any web server.
-2. From your server, when it forwards an outbound-link click. The visitor's browser sends the click to the `/dd-e` path on your own domain and your server relays it. Your server adds two fields to that relayed event: the visitor's country code and **the visitor's IP address**, so location and per-visitor counts stay correct when the event arrives from your server instead of from the browser.
+2. From your server, when it forwards an outbound-link click. The visitor's browser sends the click to a per-site random path on your own domain (shown in the page source; older cached pages use `/dd-e`) and your server relays it. Your server adds two fields to that relayed event: the visitor's country code and **the visitor's IP address**, so location and per-visitor counts stay correct when the event arrives from your server instead of from the browser.
 3. From your server, when First-Party Delivery is on: the visitor's browser sends every tracking event (the same fields as item 1) to a randomized path on your own domain and your server relays it, authenticated with this site's secret token. The relay adds the same two fields as item 2, the visitor's country code and **the visitor's IP address**, and forwards nothing else: each event is rebuilt from an allowlist and the site and account identity always come from the plugin's own settings.
 4. From your server, when a known crawler requests a page and Track Bot Visits is on. That event carries the crawler's user agent, the bot name and type, the requested URL and path, your Site ID and a timestamp. No human visitor data is in it.
 
@@ -233,6 +233,10 @@ The current detection list includes GPTBot, ChatGPT-User, ClaudeBot, PerplexityB
 
 The plugin reports detected crawlers; it does not block them.
 
+= Why does Connect say my host answers with a browser-only page? =
+
+Some hosts, mostly free hosting, put a JavaScript cookie wall in front of every request that does not carry their cookie. A browser passes it; a server request gets the wall instead of the page. DevDome verifies a site by reading a small proof file from it, so behind such a wall the connection cannot be verified, and the plugin says so. This is a setting of the host, not of WordPress or the plugin. Ask the host to allow server-to-server requests to your site, or run the site on a host without that wall.
+
 = What happens when I disconnect? =
 
 Tracking stops immediately. You can also delete the site's hosted analytics data when disconnecting or by selecting Reset Analytics. Data that remains inactive is deleted automatically after 90 days.
@@ -266,13 +270,13 @@ There are no custom tables, post meta, user meta or stored analytics events. Sho
 * A connect handle for 10 minutes.
 * The cached bot-visit figure for 1 hour.
 * The cached First-Party Delivery plan answer for a day.
-* Flood counters for `/dd-e` and First-Party relay endpoints for 2 minutes, keyed by an MD5 hash of the visitor's IP address.
+* Flood counters for the click-beacon and First-Party relay endpoints for 2 minutes, keyed by an MD5 hash of the visitor's IP address.
 
 **Public paths the plugin adds.**
 
 There are up to four:
 
-* `/dd-e`, only while connected, accepts the outbound-click beacon described in External services. It answers empty to everything else, requires the browser's own same-site Origin header, ignores requests from excluded roles, is rate limited per IP address and stores nothing.
+* The click-beacon path (per-site random, `/dd-e` on older cached pages), only while connected, accepts the outbound-click beacon described in External services. It answers empty to everything else, requires the browser's own same-site Origin header, ignores requests from excluded roles, is rate limited per IP address and stores nothing.
 * The First-Party Delivery relay, only while that switch is on, uses a randomized path unique to your site. It accepts the tracking events described in External services under the same rules and stores nothing. Its own per-IP limit runs when the site has a persistent object cache; without one, the DevDome service's per-site limit applies.
 * `/.well-known/devdome-analytics.txt`, only while connected, returns one short line of fixed text so DevDome can confirm the plugin is installed on the connected domain.
 * `/.well-known/devdome-connect-proof.txt` returns a one-way SHA-256 fingerprint of this site's secret token, never the token itself, so DevDome can confirm during connection that the request came from this site.
@@ -307,7 +311,7 @@ Do Not Track Admins is on by default. Excluded roles lets you name any role that
 
 **How to remove your data.**
 
-Disconnect stops everything immediately: the tracking script is no longer added to pages, `/dd-e` stops relaying, and the domain-verification file is no longer served.
+Disconnect stops everything immediately: the tracking script is no longer added to pages, the click-beacon path stops relaying, and the domain-verification file is no longer served.
 
 To delete data already collected by DevDome, press Reset Analytics or tick "Also delete my data on DevDome" while disconnecting. Otherwise, DevDome deletes it automatically after 90 days of inactivity.
 
@@ -334,6 +338,30 @@ Those two build inputs are not included in the distributed package. Ask for them
 7. Devices report: desktop, mobile and tablet with pageviews, visitors, clicks, countries, browsers, OS, top pages and referrers.
 
 == Changelog ==
+
+= 1.1.8 =
+
+* The tracker's inline config and the script tag's id no longer use a fixed name on every site (window.__DDCFG, devdalyt-tracker-js): each site gets its own random name, stored once, so a block-list text rule written for one site can never switch the tracker off everywhere. Older tracker copies keep reading the old name.
+* Recovered visitors: the tracker now detects an ad blocker on the device (one request to a bait address that blockers refuse), so the DevDome dashboard can count the visitors whose data only arrived because First-Party Delivery kept the tracker on your own domain.
+* Stats visible to: under Settings, tick the roles (editors, shop managers, authors) that may open the wp-admin Analytics screen and read the Overview numbers. They see the tiles and the time range only; Settings, connecting and the DevDome dashboard stay with administrators.
+
+= 1.1.7 =
+
+* First-Party Delivery is now included with every connected DevDome account, free plans included, and switches itself on when a site connects (and once for sites that were already connected and never set the switch). The switch stays yours in Settings.
+* First-Party Delivery: the local tracker folder is only created once the uploads folder has been resolved and checked, and turning the feature off reports a daily refresh event that could not be removed instead of saying saved.
+* When Connect fails because the host answers server requests with a browser-only page (a JavaScript cookie wall, seen on some free hosts), the plugin says so instead of "could not reach DevDome"; for other failures the server's reason is shown under the message.
+* Shared DevDome library 1.7.17: the connect beacon's flood guard counts an IPv6 visitor per /64 network, and the one-click install of another DevDome plugin verifies the downloaded package against the published checksum before installing.
+* Hardening (security review): the first-party relay keeps its flood guard on every host (one swept record per address), the click relay waits at most 2 seconds for the ingest, server-side bot reports are capped at 60 a minute with the user agent cut at 500 characters, and the self-hosted updater (fleet builds only) pins the update host and verifies the package checksum.
+* Stats inside wp-admin: a DevDome Analytics widget on the Dashboard (today and the last 7 days: visitors, pageviews, bot hits, bounce rate, the top 5 pages, people on the site now), "Views today" in the admin bar, and a "Views (30 Days)" column in the Posts list. The same numbers as the Analytics screen, refreshed every 10 minutes, administrators only, shown once the site is connected; when DevDome cannot be reached they say unavailable instead of zero.
+* The first activation opens the plugin screen once: the DevDome Account card when the site is not connected yet, the Overview when it is. Bulk activations never redirect.
+* The tracker relay reads the visitor address from X-Forwarded-For walked from the right behind a trusted proxy (it used to take the leftmost, client-typed entry), and the flood limiter keys on the same address, IPv6 per /64 block.
+* The status call to devdome.com carries the plugin version, so the dashboard can tell which build a site runs.
+* The tracker script reads its own tag before a prerender wait, so a prerendered page still finds its settings.
+* Hosted mode now loads the tracker from a.devdome.com/v.js and sends to a.devdome.com/v, names fewer ad-block lists match; the old analytics.devdome.com addresses keep working. Open any page with #dd-ignore to leave your own browser out of the numbers (#dd-unignore turns it back on). The tracker also reports mouse-path shape, viewport and automation markers so DevDome can measure new bot signals; no coordinates or personal data are sent.
+* The update-settings ability is marked as a change that cannot be undone, so an AI assistant connected through MCP asks before running it.
+* The outbound-click beacon on your own domain uses a per-site random path instead of the fixed `/dd-e` (which stays accepted for pages cached before the update), and the local bot-detector copy of First-Party Delivery gets a per-site name too, so ad-block lists have no fixed name to carry.
+* In cookieless mode the inline click detector sends no visitor id at all, like the tracker's pageviews, so an outbound click joins the visit it came from instead of standing alone.
+* Shared DevDome library 1.7.16: the connect request to devdome.com stays valid for 60 minutes instead of 20, and the DevDome Tools page asks the server again while a request this site started is still open, so a connection authorized in a tab that never came back still completes; the Tools page notes when DevDome Analytics is not installed; the Analytics note styles are registered through WordPress instead of a style block in the page; one shared helper reads the visitor address behind a trusted proxy; the AI Assistant is listed in the plugin catalog. After connecting, the screen you land on says which account the site is connected to and the one next step.
 
 = 1.1.6 =
 
@@ -440,6 +468,9 @@ Those two build inputs are not included in the distributed package. Ask for them
 * Fixed a fatal error that could break wp-admin on sites running several DevDome plugins when this one loaded first.
 
 == Upgrade Notice ==
+
+= 1.1.7 =
+Tracker address handling behind proxies, plugin version in the status call, per-site random click-beacon path, shared DevDome library 1.7.17.
 
 = 1.1.6 =
 Smaller database footprint for the outbound-click relay. Tracking and the dashboard are unaffected.

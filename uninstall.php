@@ -13,6 +13,7 @@ defined( 'WP_UNINSTALL_PLUGIN' ) || exit;
 
 /** Per-site cleanup: every site of a network gets it (DeepSeek round 4), the opt-in is read per site. */
 function devdalyt_uninstall_site() {
+	delete_transient('devdalyt_activation_redirect'); // the first-activation redirect flag (60 s), gone anyway
 	// Housekeeping that runs on EVERY uninstall, before the opt-in guard: unscheduling our cron
 	// event and removing the generated static-script cache file are not "user data" — leaving
 	// them behind would orphan a daily cron with no handler and a stray file in uploads/ forever
@@ -31,9 +32,12 @@ function devdalyt_uninstall_site() {
 		if ( $devdalyt_inside && '' !== $devdalyt_file && ! is_link( $devdalyt_dir ) && ! is_link( $devdalyt_file ) && is_file( $devdalyt_file ) ) {
 			wp_delete_file( $devdalyt_file );
 		}
-		$devdalyt_botd = trailingslashit( $devdalyt_dir ) . 'botd.js'; // the bot-detector copy next to the tracker (1.1.0)
-		if ( $devdalyt_inside && ! is_link( $devdalyt_dir ) && ! is_link( $devdalyt_botd ) && is_file( $devdalyt_botd ) ) {
-			wp_delete_file( $devdalyt_botd );
+		// the bot-detector copy next to the tracker: 'botd.js' (1.1.0 to 1.1.6) and the per-site derived name (1.1.7+)
+		foreach ( array( 'botd.js', substr( md5( 'botd:' . (string) $devdalyt_fp['dir'] ), 0, 8 ) . '.js' ) as $devdalyt_bn ) {
+			$devdalyt_botd = trailingslashit( $devdalyt_dir ) . $devdalyt_bn;
+			if ( $devdalyt_inside && ! is_link( $devdalyt_dir ) && ! is_link( $devdalyt_botd ) && is_file( $devdalyt_botd ) ) {
+				wp_delete_file( $devdalyt_botd );
+			}
 		}
 		if ( $devdalyt_inside && is_dir( $devdalyt_dir ) && ! is_link( $devdalyt_dir ) ) {
 			// phpcs:ignore WordPress.WP.AlternativeFunctions.file_system_operations_rmdir -- removing the plugin's own empty random dir at uninstall
@@ -46,12 +50,14 @@ function devdalyt_uninstall_site() {
 	}
 
 	delete_option( 'devdalyt_tracking_enabled' );
+	delete_option( 'devdalyt_click_path' );
 	delete_option( 'devdalyt_click_tracking_enabled' );
 	delete_option( 'devdalyt_outbound_tracking_enabled' );
 	delete_option( 'devdalyt_ai_tracking_enabled' );
 	delete_option( 'devdalyt_bot_tracking_enabled' );
 	delete_option( 'devdalyt_dnt_admins' );
 	delete_option( 'devdalyt_excluded_roles' );
+	delete_option( 'devdalyt_stats_roles' );
 	delete_option( 'devdalyt_debug_mode' );
 	delete_option( 'devdalyt_respect_dnt' );
 	delete_option( 'devdalyt_returning_visitors' );

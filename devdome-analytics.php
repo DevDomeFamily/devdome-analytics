@@ -3,7 +3,7 @@
  * Plugin Name: DevDome Analytics
  * Plugin URI: https://devdome.com/wp-plugins/analytics/
  * Description: Traffic analytics, visitor statistics and click tracking for WordPress, with AI referral detection and bot-filtered numbers.
- * Version: 1.1.6
+ * Version: 1.1.8
  * Author: DevDome
  * Author URI: https://devdome.com
  * License: GPLv2 or later
@@ -30,17 +30,17 @@ if ( file_exists( __DIR__ . '/wporg-build.php' ) ) {
 	require __DIR__ . '/wporg-build.php';
 }
 
-define( 'DEVDALYT_VERSION', '1.1.6' );
+define( 'DEVDALYT_VERSION', '1.1.8' );
 define( 'DEVDALYT_FILE', __FILE__ );
 define( 'DEVDALYT_DIR', plugin_dir_path( __FILE__ ) );
 define( 'DEVDALYT_URL', plugin_dir_url( __FILE__ ) );
 
 // Service URLs — ALL on the analytics.devdome.com Cloudflare Worker (consolidated 2026-06-08 into one
 // pipeline + one bot-detection brain; moved off analytics.processdome.com 2026-06-10 for the DevDome launch).
-define( 'DEVDALYT_DEFAULT_API_ENDPOINT', 'https://analytics.devdome.com/api/event' );
+define( 'DEVDALYT_DEFAULT_API_ENDPOINT', 'https://a.devdome.com/v' ); // 20 Oct 2026 (M040): neutral host + path, the analytics.devdome.com names stay served
 define( 'DEVDALYT_DEFAULT_STATUS_ENDPOINT', 'https://analytics.devdome.com/api/plugin/status' );
 define( 'DEVDALYT_DEFAULT_STATS_ENDPOINT', 'https://analytics.devdome.com/api/plugin/stats' );
-define( 'DEVDALYT_DEFAULT_SCRIPT_URL', 'https://analytics.devdome.com/track.js' );
+define( 'DEVDALYT_DEFAULT_SCRIPT_URL', 'https://a.devdome.com/v.js' );
 define( 'DEVDALYT_DEFAULT_DASHBOARD_URL', 'https://analytics.devdome.com/admin' );
 define( 'DEVDALYT_DEFAULT_ACCOUNT_URL', 'https://devdome.com' );
 
@@ -83,6 +83,7 @@ add_filter( 'devdcorev1_error_report_log', function ( $lines, $plugin ) {
 add_filter( 'devdcorev1_error_report_redact', function ( $text, $plugin ) {
 	return 'devdome-analytics' === $plugin ? devdalyt_redact( $text ) : $text;
 }, 10, 2 );
+require_once DEVDALYT_DIR . 'includes/wp-admin-stats.php'; // Dashboard widget, admin-bar views, Posts column (20 Oct 2026, M140)
 require_once DEVDALYT_DIR . 'includes/abilities.php'; // WordPress Abilities API (6.9+): registers nothing on older versions
 
 // Self-hosted update feed (api.devdome.com). The plugin checks this JSON and WP shows
@@ -325,7 +326,45 @@ add_action( 'admin_init', function () {
 	}
 } );
 
-register_activation_hook( __FILE__, function () {
+// First activation (the activation hook sets the transient): open this plugin's screen once. Bulk activation, AJAX,
+// cron and WP-CLI never redirect.
+add_action( 'admin_init', function () {
+	if ( ! get_transient( 'devdalyt_activation_redirect' ) ) {
+		return;
+	}
+	delete_transient( 'devdalyt_activation_redirect' );
+	// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- read-only: a bulk activation never redirects.
+	if ( isset( $_GET['activate-multi'] ) || wp_doing_ajax() || wp_doing_cron() || ( defined( 'WP_CLI' ) && WP_CLI ) || ! current_user_can( 'activate_plugins' ) ) {
+		return;
+	}
+	wp_safe_redirect( admin_url( 'admin.php?page=devdome-analytics' ) );
+	exit;
+} );
+/**
+ * First-Party Delivery on by default (owner 28 Oct 2026): once per site, when the site is connected and the owner
+ * never touched the switch (no option row at all), turn it on through the same path the settings screen uses, so
+ * the entitlement is asked, the local script copy is provisioned and the daily refresh is scheduled. Runs on the
+ * connect hook (new sites) and once on an admin request (sites connected before this version). A site whose owner
+ * switched it off keeps it off: the option row exists then.
+ */
+function devdalyt_fp_default_on() {
+	if ( get_option( 'devdalyt_fp_defaulted', false ) || null !== get_option( 'devdalyt_first_party', null ) ) {
+		return;
+	}
+	if ( ! class_exists( 'DEVDALYT_Analytics' ) || ! class_exists( 'DEVDALYT_Rest' ) || ! DEVDALYT_Analytics::is_connected( false ) ) {
+		return;
+	}
+	devdalyt_option_write( 'devdalyt_fp_defaulted', 1 ); // once, whatever the answer below: no retry loop on a host that refuses
+	DEVDALYT_Rest::apply_settings( array( 'first_party' => true ) );
+}
+add_action( 'devdcorev1_connected', 'devdalyt_fp_default_on', 20 );
+add_action( 'admin_init', 'devdalyt_fp_default_on', 20 );
+
+register_activation_hook( __FILE__, function ( $network_wide = false ) {
+	// First activation only: the next admin page load opens this plugin's screen (never network-wide, never WP-CLI).
+	if (empty($network_wide) && !(defined('WP_CLI') && WP_CLI)) {
+		set_transient('devdalyt_activation_redirect', 1, 60);
+	}
 	// Fresh install = no version row yet (checked BEFORE seeding). Only then does the
 	// excluded-roles default apply — re-activating an existing site changes nothing.
 	$fresh = ( null === get_option( 'devdalyt_plugin_version', null ) );

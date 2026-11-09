@@ -72,7 +72,14 @@ class DEVDALYT_Admin {
 		}
 		$start = ( new DEVDALYT_API() )->connect_start( $clean );
 		if ( empty( $start['ok'] ) ) {
-			wp_safe_redirect( add_query_arg( 'dd_error', 'start', $clean ) );
+			// Carry the reason (25 Oct 2026, cointrix.infinityfree.io): "could not reach DevDome" hid a 401 whose real
+			// cause was the host answering every server request with a JavaScript cookie wall, so the connect proof
+			// was never readable. One GET of our own proof address tells the two apart; 'host-wall' renders its own line.
+			$why = isset( $start['message'] ) ? (string) $start['message'] : '';
+			if ( self::connect_proof_walled() ) {
+				$why = 'host-wall';
+			}
+			wp_safe_redirect( add_query_arg( array( 'dd_error' => 'start', 'dd_why' => rawurlencode( substr( sanitize_text_field( $why ), 0, 160 ) ) ), $clean ) );
 			exit;
 		}
 		if ( ! set_transient( 'devdalyt_conn_' . $start['request_token'], $start['nonce'], 20 * MINUTE_IN_SECONDS ) || get_transient( 'devdalyt_conn_' . $start['request_token'] ) !== $start['nonce'] ) {
@@ -87,11 +94,14 @@ class DEVDALYT_Admin {
 	}
 
 	public function add_menu() {
+		// "Stats visible to" roles (1.1.8) reach the screen with 'read'; WordPress then hangs the DevDome menu on this
+		// submenu for them (the suite overview stays manage_options). Everyone else keeps manage_options.
+		$cap = current_user_can( 'manage_options' ) ? 'manage_options' : ( devdalyt_can_view_stats() ? 'read' : 'manage_options' );
 		add_submenu_page(
 			DEVDCOREV1_TOOLS_MENU_SLUG,
 			__( 'DevDome Analytics', 'devdome-analytics' ),
 			__( 'Analytics', 'devdome-analytics' ),
-			'manage_options',
+			$cap,
 			self::PAGE,
 			array( $this, 'render' ),
 			1
@@ -124,6 +134,9 @@ class DEVDALYT_Admin {
 	/** Page-scoped CSS attached to the shared stylesheet via wp_add_inline_style(). */
 	private static function inline_css() {
 		return '
+			/* DESIGN.md 32: hero number tiles, ONE size in every plugin (Backup & Migration 1.0.1 = the reference, owner 5 Nov 2026). */
+			.dd-app .dd-stats { gap:16px; } .dd-app .dd-stats .dd-stat { padding:14px 12px; } .dd-app .dd-stats .dd-stat-num { font-size:24px; line-height:24px; font-weight:700; }
+			.dd-app .dd-stats .dd-stat-lbl { font-size:12px; line-height:16px; margin-top:6px; color:#374151; } .dd-app .dd-stats .dd-stat-sub { font-size:11px; line-height:1.5; margin-top:2px; color:#374151; }
 			.dd-app .dd-tabs { display:flex; align-items:center; gap:4px; background:#fff; padding:0 24px; }
 			.dd-app .bp-conn { display:flex; align-items:center; gap:16px; background:#fff; border:1px solid #e5e7eb; border-radius:12px; padding:18px 20px; margin-bottom:12px; box-shadow:0 1px 2px rgba(0,0,0,.05); flex-wrap:wrap; }
 			.dd-app .bp-conn-ci { display:inline-flex; align-items:center; justify-content:center; width:46px; height:46px; border-radius:12px; background:linear-gradient(150deg,#3b82f6,#2563eb 55%,#1d4ed8); box-shadow:0 7px 15px -6px rgba(37,99,235,.6); flex:none; color:#fff; font-weight:800; letter-spacing:-1px; font-size:18px; }
@@ -156,6 +169,16 @@ class DEVDALYT_Admin {
 			.dd-app .da-optlist { display:block; }
 			.dd-app .da-optlist .dd-opt { display:flex; align-items:center; gap:6px; margin:0 0 8px; }
 			.dd-app .da-optlist .dd-opt:last-child { margin-bottom:0; }
+			/* 28 Oct 2026 (audit): phones. The header row and its action group wrap, the stats grid drops to two columns, so no screen scrolls sideways at 390 px. */
+			.dd-app .da-head-row { flex-wrap:wrap; }
+			.dd-app .da-head-actions { flex-wrap:wrap; }
+			@media (max-width:600px) {
+				.dd-app .da-head-actions { width:100%; margin-left:0; }
+				.dd-app #da-grid { grid-template-columns:repeat(2,1fr) !important; }
+				.dd-app .dd-tabs { flex-wrap:wrap; }
+				/* hidden tooltip boxes (280 px, absolute) still count toward the page width on phones: pin them to the viewport instead */
+				.dd-app .dd-tip-box { position:fixed; left:16px; right:16px; top:auto; bottom:auto; width:auto; max-width:none; transform:none; margin:0; }
+			}
 		';
 	}
 
@@ -253,7 +276,7 @@ class DEVDALYT_Admin {
 		$r = wp_remote_post( (string) get_option( 'devdalyt_status_endpoint', DEVDALYT_DEFAULT_STATUS_ENDPOINT ), array(
 			'timeout' => 8,
 			'headers' => array( 'Content-Type' => 'application/json' ),
-			'body'    => wp_json_encode( array( 'site_id' => $site, 'site_domain' => $site, 'site_token' => $token ) ),
+			'body'    => wp_json_encode( array( 'site_id' => $site, 'site_domain' => $site, 'site_token' => $token, 'v' => DEVDALYT_VERSION ) ), // v: the worker notes which plugin build reports (dashboard "Analytics installed" state)
 		) );
 		if ( is_wp_error( $r ) ) {
 			return;
@@ -305,21 +328,24 @@ class DEVDALYT_Admin {
 	}
 
 	public function render() {
-		if ( ! current_user_can( 'manage_options' ) ) {
+		if ( ! devdalyt_can_view_stats() ) {
 			wp_die( esc_html__( 'You are not allowed to view this page.', 'devdome-analytics' ) );
 		}
+		$viewer = ! current_user_can( 'manage_options' ); // a "Stats visible to" role: the Overview tiles only, no Settings tab, no account, no connect
 		// The page is built inside a guard window and buffered (DESIGN.md 24): a query that failed
 		// while it was built gets a red banner on top instead of a screen that quietly shows defaults.
 		devdalyt_db_guard_begin();
 		ob_start();
 
-		self::maybe_sync_remote_connection();
+		if ( ! $viewer ) {
+			self::maybe_sync_remote_connection();
+		}
 		// Entitlement freshness on its own short gate: a plan change (upgrade OR downgrade)
 		// must show on the First-Party row within minutes, not the 15-min connection cadence
 		// or the day-long verdict cache. One cheap GET, admins-only, this screen only;
 		// fp_entitlement() makes no request at all while the site is unconnected.
-		$connected   = DEVDALYT_Analytics::is_connected();
-		if ( $connected && false === get_transient( 'devdalyt_fp_ent_sync' ) ) { // never before a connection exists (Codex round 2)
+		$connected   = DEVDALYT_Analytics::is_connected( ! $viewer ); // a viewer's visit never rewrites the identity
+		if ( ! $viewer && $connected && false === get_transient( 'devdalyt_fp_ent_sync' ) ) { // never before a connection exists (Codex round 2)
 			set_transient( 'devdalyt_fp_ent_sync', 1, 2 * MINUTE_IN_SECONDS );
 			DEVDALYT_Tracker::fp_entitlement( true );
 		}
@@ -344,6 +370,7 @@ class DEVDALYT_Admin {
 			$tab = 'overview';
 		}
 		$excluded_roles = (array) get_option( 'devdalyt_excluded_roles', array() );
+		$stats_roles    = array_map( 'strval', (array) get_option( 'devdalyt_stats_roles', array() ) );
 		if ( ! function_exists( 'get_editable_roles' ) ) {
 			require_once ABSPATH . 'wp-admin/includes/user.php';
 		}
@@ -366,14 +393,14 @@ class DEVDALYT_Admin {
 		<div class="dd-app min-h-screen bg-gray-50 text-[#3c434a] font-sans text-[13px]"
 		     id="da-app" data-rest="<?php echo esc_attr( $rest ); ?>" data-nonce="<?php echo esc_attr( $nonce ); ?>" data-dashboard="<?php echo esc_attr( $dashboard ); ?>" data-connected="<?php echo $connected ? '1' : '0'; ?>" data-version="<?php echo esc_attr( DEVDALYT_VERSION ); ?>">
 			<div class="bg-white border-b border-gray-200 shadow-sm" style="position:sticky;top:var(--wp-admin--admin-bar--height,32px);z-index:100;">
-				<div class="max-w-5xl px-6 py-4 flex items-center gap-3">
+				<div class="max-w-5xl px-6 py-4 flex items-center gap-3 da-head-row">
 					<div class="p-1.5 rounded text-white inline-flex items-center justify-center" style="background:linear-gradient(135deg,#2563eb,#1d4ed8);">
 						<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v16a2 2 0 0 0 2 2h16"/><path d="M18 17V9"/><path d="M13 17V5"/><path d="M8 17v-3"/></svg>
 					</div>
 					<h1 class="text-xl font-bold text-gray-800" style="margin:0;line-height:1.25;">DevDome Analytics</h1>
-					<div style="margin-left:auto;display:flex;align-items:center;gap:16px;font-size:13px;font-weight:600;color:#374151;">
+					<div class="da-head-actions" style="margin-left:auto;display:flex;align-items:center;gap:16px;font-size:13px;font-weight:600;color:#374151;">
 						<span>Status: <span class="da-pill <?php echo $connected ? 'is-on' : 'is-off'; ?>" id="da-status"><?php echo $connected ? 'Connected' : 'Not connected'; ?></span></span>
-						<?php if ( $connected ) : ?>
+						<?php if ( $connected && ! $viewer ) : ?>
 							<a class="dd-btn-primary" href="<?php echo esc_url( $dashboard ); ?>" target="_blank" rel="noopener">View Full Analytics</a>
 						<?php endif; ?>
 						<a class="da-bug-btn" href="<?php echo esc_url( 'https://devdome.com/report-bug?plugin=devdome-analytics&v=' . DEVDALYT_VERSION ); ?>" target="_blank" rel="noopener noreferrer" title="Report a bug" style="width:36px;height:36px;border-radius:50px;border:1px solid #dadce0;background:#fff;display:grid;place-items:center;color:#5f6368;text-decoration:none;">
@@ -383,7 +410,9 @@ class DEVDALYT_Admin {
 				</div>
 				<div class="dd-tabs max-w-5xl" style="margin:0;border-bottom:0;" role="tablist">
 					<a class="dd-tab <?php echo 'overview' === $tab ? 'is-active' : ''; ?>" href="#overview" role="tab" data-dd-tab="overview"><span class="dashicons dashicons-visibility"></span> Overview</a>
+					<?php if ( ! $viewer ) : ?>
 					<a class="dd-tab <?php echo 'settings' === $tab ? 'is-active' : ''; ?>" href="#settings" role="tab" data-dd-tab="settings"><span class="dashicons dashicons-admin-generic"></span> Settings</a>
+					<?php endif; ?>
 				</div>
 			</div>
 			<main>
@@ -391,7 +420,11 @@ class DEVDALYT_Admin {
 				<div class="dd-tabpanel<?php echo 'overview' === $tab ? ' is-active' : ''; ?>" data-dd-panel="overview" role="tabpanel">
 				<div class="max-w-5xl px-6 py-6 space-y-8">
 
-					<?php if ( ! $connected ) : ?>
+					<?php if ( ! $connected && $viewer ) : ?>
+					<section>
+						<div class="dd-card"><p style="margin:0;color:#374151;"><?php esc_html_e( 'This site is not connected to DevDome yet. Ask an administrator to connect it; the numbers appear here once it is.', 'devdome-analytics' ); ?></p></div>
+					</section>
+					<?php elseif ( ! $connected ) : ?>
 					<!-- Connect card: the Bot Protection card 1:1 (badge, title, consent with links, button right) -->
 					<section>
 						<?php if ( get_option( 'devdalyt_remote_disconnected', false ) ) : ?>
@@ -405,11 +438,11 @@ class DEVDALYT_Admin {
 								echo esc_html(
 									'verify' === $oauth_error ? 'We could not verify this site with DevDome. Please try again.'
 									: ( 'badid' === $oauth_error ? 'That account did not look right. Please try again.'
-									: ( 'start' === $oauth_error ? 'We could not reach DevDome to start the connection. Please try again shortly.'
+									: ( 'start' === $oauth_error ? ( 'host-wall' === $oauth_why ? 'Your hosting answers server requests with a browser-only page (a JavaScript cookie wall), so DevDome cannot verify this site. This is a setting of the host, common on free hosting: ask the host to allow server-to-server requests to your site, or run the site on a host without that wall.' : 'We could not reach DevDome to start the connection. Please try again shortly.' )
 									: 'That connect link expired. Please try again.' ) )
 								);
 								?>
-								<?php if ( '' !== $oauth_why ) : ?><br><span style="font-family:ui-monospace,Menlo,monospace;font-size:12px;">Detail: <?php echo esc_html( $oauth_why ); ?></span><?php endif; ?>
+								<?php if ( '' !== $oauth_why && 'host-wall' !== $oauth_why ) : ?><br><span style="font-family:ui-monospace,Menlo,monospace;font-size:12px;">Detail: <?php echo esc_html( $oauth_why ); ?></span><?php endif; ?>
 								<?php if ( '' !== $oauth_retry_url ) : ?><br><a href="<?php echo esc_url( $oauth_retry_url ); ?>" style="font-weight:600;">Try again</a><?php endif; ?>
 								<?php if ( function_exists( 'devdcorev1_error_report_button' ) ) : ?><br><?php echo devdcorev1_error_report_button( 'devdome-analytics', DEVDALYT_VERSION, 'Connect failed (' . $oauth_error . ')' . ( '' !== $oauth_why ? ': ' . $oauth_why : '' ), 'Analytics connect' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped by the core helper ?><?php endif; ?>
 							</p>
@@ -451,7 +484,7 @@ class DEVDALYT_Admin {
 						<div class="dd-card">
 								<div class="dd-stats" id="da-grid" style="grid-template-columns:repeat(5,1fr);display:grid;">
 								<?php foreach ( $metrics as $m ) : ?>
-									<div class="dd-stat" style="padding:16px;">
+									<div class="dd-stat">
 										<div class="dd-stat-num" id="da-m-<?php echo esc_attr( $m[0] ); ?>" style="color:<?php echo esc_attr( $m[2] ); ?>;">—</div>
 										<div class="dd-stat-lbl"><?php echo esc_html( $m[1] ); ?></div>
 										<?php // (live is its own tile now; no per-tile subtext) ?>
@@ -461,7 +494,7 @@ class DEVDALYT_Admin {
 						</div>
 					</section>
 
-					<?php if ( $connected ) : ?>
+					<?php if ( $connected && ! $viewer ) : ?>
 					<!-- Account (management — only once connected; connecting lives in the hero above) -->
 					<section>
 						<div class="dd-sec-head"><span class="dashicons dashicons-admin-links dd-ico"></span><h2 class="dd-h2">DevDome Account</h2></div>
@@ -502,6 +535,7 @@ class DEVDALYT_Admin {
 
 				</div>
 				</div>
+				<?php if ( ! $viewer ) : ?>
 				<div class="dd-tabpanel<?php echo 'settings' === $tab ? ' is-active' : ''; ?>" data-dd-panel="settings" role="tabpanel">
 				<div class="max-w-5xl px-6 py-6 space-y-8">
 
@@ -521,7 +555,7 @@ class DEVDALYT_Admin {
 								$on     = ! empty( $switch_values[ $key ] );
 								$frozen = ( 'first_party' === $key && ( ! $fp_connected || ! $fp_allowed ) ); ?>
 								<?php
-								// Service entitlement gate (Pro and up): the reason sits in its own
+								// Service entitlement gate (every connected account since 28 Oct 2026): the reason sits in its own
 								// full-width strip ABOVE the frozen row, never inside the value cell.
 								if ( $frozen && ! $fp_connected ) : ?>
 									<tr>
@@ -545,7 +579,7 @@ class DEVDALYT_Admin {
 									<tr>
 										<td colspan="2" style="padding:20px 0 16px;">
 											<p style="margin:0;font-size:13px;color:#6b7280;">
-												<?php esc_html_e( 'Included in the Pro plan and above.', 'devdome-analytics' ); ?>
+												<?php esc_html_e( 'Included with every connected DevDome account.', 'devdome-analytics' ); ?>
 												<a href="https://devdome.com/pricing/" target="_blank" rel="noopener"><?php esc_html_e( 'See plans', 'devdome-analytics' ); ?></a>
 											</p>
 										</td>
@@ -581,6 +615,19 @@ class DEVDALYT_Admin {
 						</div>
 					</section>
 
+					<!-- Stats visible to (1.1.8; saved via the sticky footer with the excluded roles) -->
+					<section>
+						<div class="dd-sec-head"><span class="dashicons dashicons-chart-bar dd-ico"></span><h2 class="dd-h2">Stats visible to</h2></div>
+						<div class="dd-card">
+							<div class="dd-opts da-optlist">
+								<?php foreach ( $roles as $role => $info ) : if ( 'administrator' === $role ) { continue; } ?>
+									<label class="dd-opt"><input type="checkbox" class="dd-check" data-stats-role="<?php echo esc_attr( $role ); ?>" <?php checked( in_array( $role, $stats_roles, true ) ); ?>> <?php echo esc_html( translate_user_role( $info['name'] ) ); ?></label>
+								<?php endforeach; ?>
+							</div>
+							<p class="dd-hint">Logged-in users with these roles can open this screen and read the Overview numbers. <?php self::tip( 'Administrators always can. A ticked role sees the Overview tiles and the time range only: no Settings tab, no connect, disconnect or reset, and no link into the DevDome dashboard.' ); ?></p>
+						</div>
+					</section>
+
 					<footer class="dd-footer">
 						<div class="dd-footer-inner">
 							<div class="dd-footer-actions">
@@ -592,6 +639,7 @@ class DEVDALYT_Admin {
 
 				</div>
 				</div>
+				<?php endif; // ! $viewer ?>
 			</main>
 		</div>
 		<?php
@@ -604,5 +652,32 @@ class DEVDALYT_Admin {
 		}
 		devdalyt_db_guard_end();
 		echo $html; // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- the buffered page, escaped where built
+	}
+
+	/**
+	 * Does this site's own connect-proof address answer with a browser-only page? Some hosts (free hosting
+	 * in particular) put a JavaScript cookie wall in front of every request that lacks their cookie, so
+	 * DevDome's server can never read the proof and every connect start ends in a 401. One GET of the query
+	 * form, the same spelling the server probes. Anything but a clear wall answers false, so this never
+	 * masks another cause.
+	 */
+	private static function connect_proof_walled() {
+		$r = wp_remote_get( home_url( '/?devdome-connect-proof=1' ), array( 'timeout' => 8, 'redirection' => 2 ) );
+		if ( is_wp_error( $r ) ) {
+			return false;
+		}
+		return self::proof_answer_is_wall( (int) wp_remote_retrieve_response_code( $r ), (string) wp_remote_retrieve_body( $r ) );
+	}
+
+	/** Pure classifier for the check above: a 200 whose body is a script page instead of the 64-hex proof. */
+	public static function proof_answer_is_wall( $code, $body ) {
+		if ( 200 !== (int) $code ) {
+			return false;
+		}
+		$body = trim( substr( (string) $body, 0, 4096 ) );
+		if ( preg_match( '/^[0-9a-f]{64}$/', $body ) ) {
+			return false; // the proof is readable: the failure is something else
+		}
+		return false !== stripos( $body, '<script' );
 	}
 }

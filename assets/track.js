@@ -8,16 +8,43 @@
  *        internal_click, search, 404_hit.
  */
 (function () {
+  // document.currentScript is only set while this tag executes, so it is read here, before the
+  // prerender wait below may defer the rest of the tracker to a later event.
+  var CURRENT_SCRIPT = document.currentScript;
+  function run() {
   // One-shot per page load: if track.js is included or injected twice (the connector tag AND a manually
   // pasted tag, or a plugin double-enqueue), each copy fires its own pageview ~seconds apart, inflating
   // pageview counts. Guard on a window flag so exactly one instance runs per document.
   if (window.__ddTrackerLoaded) return;
   window.__ddTrackerLoaded = true;
-  var SCRIPT = document.currentScript;
+  // Owner device opt-out (M056, 20 Oct 2026): open any page of the site with #dd-ignore once and this browser is
+  // never counted again (#dd-unignore turns it back on). A local flag only; nothing leaves the device.
+  try {
+    var hsh = location.hash;
+    if (hsh === "#dd-ignore") { localStorage.setItem("dd_ignore", "1"); }
+    else if (hsh === "#dd-unignore") { localStorage.removeItem("dd_ignore"); }
+    if (localStorage.getItem("dd_ignore") === "1") return;
+  } catch (_) {}
+  var SCRIPT = CURRENT_SCRIPT;
   // The connector injects this tag with `async`, where document.currentScript is null at run time, so
   // it prints window.__DDCFG just before the tag. Prefer that; fall back to the script's own data-*
   // attrs for manually-pasted (defer) tags on non-WP sites.
-  var CFG    = (window.__DDCFG && typeof window.__DDCFG === "object") ? window.__DDCFG : {};
+  // 29 Oct 2026: plugin 1.1.8+ prints the config under a per-site random global named by the tag's data-c
+  // attribute (a fixed window.__DDCFG was one block-list text rule away from breaking every site). The
+  // async tag has no currentScript, so the tag is found by its data-c; window.__DDCFG stays for older plugins.
+  var CFG = {};
+  try {
+    var cn = SCRIPT && SCRIPT.getAttribute("data-c");
+    if (!cn) {
+      var cs = document.querySelectorAll("script[data-c]");
+      for (var ci = 0; ci < cs.length; ci++) {
+        var nm = cs[ci].getAttribute("data-c");
+        if (nm && window[nm] && typeof window[nm] === "object") { cn = nm; if (!SCRIPT) SCRIPT = cs[ci]; break; }
+      }
+    }
+    if (cn && window[cn] && typeof window[cn] === "object") CFG = window[cn];
+    else if (window.__DDCFG && typeof window.__DDCFG === "object") CFG = window.__DDCFG;
+  } catch (_) { CFG = (window.__DDCFG && typeof window.__DDCFG === "object") ? window.__DDCFG : {}; }
   var SITE   = CFG.site || (SCRIPT && (SCRIPT.getAttribute("data-site") || SCRIPT.getAttribute("data-site-id"))) || location.hostname;
   var API    = CFG.endpoint || (SCRIPT && SCRIPT.getAttribute("data-endpoint")) || resolveDefaultEndpoint();
   var SITE_ID = CFG.siteId || (SCRIPT && SCRIPT.getAttribute("data-site-id")) || SITE;
@@ -27,19 +54,20 @@
   // (beacons same-origin → ad-blockers/privacy browsers can't drop it). That owns outbound clicks, so
   // track.js must NOT also fire them here (double count). track.js still does pageviews/engagement.
   var FP_CLICKS = !!(CFG.fp);
-  // The site's click switches (review 2026-09-11): the connector prints them in __DDCFG; manually
-  // pasted tags may carry data-click-tracking / data-outbound-tracking. Default on.
+  // The site's click switches (review 2026-09-11, synced from the plugin copy 2026-10-02): the connector
+  // prints them in __DDCFG; manually pasted tags may carry data-click-tracking / data-outbound-tracking.
+  // Default on. CLICKS gates internal / search / ad clicks, OUTBOUND gates the outbound (Clicks metric) send.
   var CLICKS   = (CFG.clicks !== undefined) ? !!CFG.clicks : !(SCRIPT && SCRIPT.getAttribute("data-click-tracking") === "false");
-  // "Track AI Referrals" (owner 2026-09-15): sent with every event as ai_ref; the ingest labels a visit that arrived
-  // from an AI assistant (ChatGPT, Perplexity, Claude, Gemini, Copilot, ...) as source "ai" only while it is on.
-  var AI_REF   = (CFG.ai !== undefined) ? !!CFG.ai : !(SCRIPT && SCRIPT.getAttribute("data-ai-tracking") === "false");
-  // The bot detector: the plugin's own copy in first-party mode (data-botd / CFG.botd), else the file next to the endpoint.
-  var BOTD_URL = CFG.botd || (SCRIPT && SCRIPT.getAttribute("data-botd")) || "";
   var OUTBOUND = (CFG.outbound !== undefined) ? !!CFG.outbound : !(SCRIPT && SCRIPT.getAttribute("data-outbound-tracking") === "false");
 
   // Honor "Do Not Track" when the site enabled the switch — bail before any identity or beacon.
   var RESPECT_DNT = (CFG.respectDnt !== undefined) ? !!CFG.respectDnt
     : (SCRIPT && SCRIPT.getAttribute("data-respect-dnt") === "true");
+  // "Track AI Referrals" (owner 2026-09-15): sent with every event as ai_ref; the ingest labels a visit that arrived
+  // from an AI assistant (ChatGPT, Perplexity, Claude, Gemini, Copilot, ...) as source "ai" only while it is on.
+  var AI_REF   = (CFG.ai !== undefined) ? !!CFG.ai : !(SCRIPT && SCRIPT.getAttribute("data-ai-tracking") === "false");
+  // The bot detector: the plugin's own copy in first-party mode (data-botd / CFG.botd), else the file next to the endpoint.
+  var BOTD_URL = CFG.botd || (SCRIPT && SCRIPT.getAttribute("data-botd")) || "";
   if (RESPECT_DNT && (navigator.doNotTrack === "1" || window.doNotTrack === "1" || navigator.msDoNotTrack === "1" || navigator.globalPrivacyControl === true)) return; // GPC counts like DNT (DeepSeek round 6)
 
   function resolveDefaultEndpoint() {
@@ -192,8 +220,18 @@
   }
 
   // --- send -------------------------------------------------------------
-  // The link's host is an Amazon store host (amazon.<tld>, with or without a subdomain), nothing else.
-  function amazonHost(u) { try { var h = new URL(u, location.href).hostname.toLowerCase(); return /(^|\.)amazon\.(com|co\.uk|de|fr|it|es|ca|com\.au|co\.jp|in|com\.br|com\.mx|nl|se|pl|sg|ae|sa|com\.tr|eg|cn|com\.be|ie)$/.test(h); } catch (_) { return false; } }
+  // Ad-block presence probe (owner 29 Oct 2026): one cross-origin GET to a bait URL that matches plain
+  // EasyPrivacy rules ("/beacon.js", "/collect?event=") on the hosted analytics host. A list-based blocker
+  // (uBlock Origin, Brave Shields, AdGuard, Opera/Vivaldi built-ins) refuses the request and fetch rejects;
+  // everyone else gets a 204. Rides every event as adb=1/0 so the dashboard can count the visitors whose
+  // data only arrived because First-Party Delivery kept the real tracker on the site's own domain.
+  // The devdome hosts themselves are on no public list (checked 29 Oct 2026), so the bait path is what
+  // gets blocked, never the host. Unknown (probe still running) = the key is simply absent.
+  var ADB = null;
+  try {
+    fetch("https://analytics.devdome.com/beacon.js/collect?event=1", { mode: "no-cors", cache: "no-store", credentials: "omit" })
+      .then(function () { ADB = false; }, function () { ADB = true; });
+  } catch (_) {}
   function basePayload() {
     var p = {
       site_id: SITE_ID,
@@ -215,6 +253,7 @@
       ai_ref: AI_REF ? 1 : 0
     };
     if (ACCOUNT) p.account_id = ACCOUNT;
+    if (ADB !== null) p.adb = ADB ? 1 : 0;
     // optional source marker from URL params
     try {
       var qs = new URLSearchParams(location.search);
@@ -231,6 +270,9 @@
   function post(body) {
     return fetch(API, { method: "POST", headers: {"Content-Type":"text/plain;charset=UTF-8"}, body: body, keepalive: true, mode: "cors" });
   }
+  // The endpoint is on another origin than the page (hosted mode). First-Party Delivery and the
+  // plugin relay keep the endpoint on the site itself.
+  var THIRD_PARTY = (function () { try { return new URL(API, location.href).origin !== location.origin; } catch (_) { return true; } })();
   // Offline / transient-failure outbox: a beacon or fetch that doesn't go through is queued to
   // localStorage (capped) and retried on the next page load, so a network blip doesn't silently drop
   // the event. The backend dedups pageviews loosely (max engaged per session/page), so a rare retry
@@ -264,7 +306,12 @@
     // Use text/plain so the request is CORS-"simple" (no preflight). A preflighted beacon fired on
     // page-unload (the dwell/engagement ping) gets dropped by browsers; text/plain delivers reliably.
     // The worker parses the JSON body regardless of content-type.
-    if (useBeacon && navigator.sendBeacon) {
+    // 2026-10-19 (ad-block exposure study): sendBeacon only to a FIRST-PARTY endpoint. EasyPrivacy's
+    // `*$ping,third-party` rule (uBlock Origin, Brave, every HaGeZi tier) drops every third-party
+    // beacon, and sendBeacon reports success before the extension blocks it, so the fetch fallback
+    // below never ran: engagement, dwell, interacted and clicks were silently lost on those visitors.
+    // fetch with keepalive survives page unload the same way and is filtered like any other request.
+    if (useBeacon && navigator.sendBeacon && !THIRD_PARTY) {
       // sendBeacon returns false when the UA queue is full / payload too large — fall through to fetch.
       try { if (navigator.sendBeacon(API, new Blob([body], { type: "text/plain;charset=UTF-8" }))) return; } catch (_) {}
     }
@@ -306,24 +353,49 @@
   // profile-spoofing automation (headless / Selenium / Puppeteer / Playwright / ...) is scored a bot at
   // insert even though browser/os/device look real. Bounded + fail-open: the pageview always goes out
   // within ~700ms even if BotD is slow, blocked, or unsupported — it is never delayed away or dropped.
+  // Signals (20 Oct 2026, closed-vendor study items 3-13, measured server-side, never a verdict here): viewport vs
+  // screen, touch points, cores, memory, fullscreen / standalone, automation and AI-agent markers, the newest Chrome
+  // major whose shipped API this engine really has (claimed version vs engine), and whether BotD ran.
+  function sigFields(bd) {
+    var s = { vw: window.innerWidth || 0, vh: window.innerHeight || 0, tp: navigator.maxTouchPoints || 0, hc: navigator.hardwareConcurrency || 0, dm: navigator.deviceMemory || 0, fs: 0, am: 0, ev: 0, bd: bd };
+    try { s.fs = (document.fullscreenElement || (window.matchMedia && matchMedia("(display-mode: standalone)").matches)) ? 1 : 0; } catch (_) {}
+    try {
+      if (navigator.webdriver === true) s.am |= 1;
+      if (document.modelContext) s.am |= 2;                                           // WebMCP = an AI agent browser API
+      if (window._bot || window.__nightmare || window.callPhantom || window._phantom || window.phantom) s.am |= 4;
+      if (window.__polypane) s.am |= 8;
+      if (Math.random() === Math.random()) s.am |= 16;                                 // seeded / stubbed RNG
+    } catch (_) {}
+    // Feature ladder (Chrome family only): each API shipped in the named Chrome major; the engine's real major is at
+    // least the last rung it passes. The server compares it with the major the user agent string claims.
+    try {
+      if (/Chrome\/|CriOS\//.test(navigator.userAgent)) {
+        var ladder = [[90, function () { return !!navigator.userAgentData; }], [110, function () { return !![].toSorted; }], [117, function () { return !!Object.groupBy; }], [119, function () { return !!Promise.withResolvers; }], [120, function () { return !!URL.canParse; }], [122, function () { return !!Set.prototype.union; }], [123, function () { return CSS.supports("field-sizing", "content"); }], [129, function () { return !!Intl.DurationFormat; }], [135, function () { return typeof Float16Array !== "undefined"; }], [136, function () { return !!RegExp.escape; }]];
+        for (var i = 0; i < ladder.length; i++) { var ok = false; try { ok = !!ladder[i][1](); } catch (_) {} if (ok) s.ev = ladder[i][0]; else break; }
+      }
+    } catch (_) {}
+    return s;
+  }
   (function () {
-    var sent = false;
+    var sent = false, _bd = "off";
     function firePv(verdict) {
       if (sent) return; sent = true;
       if (verdict && typeof verdict.bot !== "undefined") {
         pvExtra.botd = verdict.bot;
         if (verdict.kind) pvExtra.botd_kind = verdict.kind;
       }
-      send("pageview", (pvExtra.transit_from || pvExtra.rc || typeof pvExtra.botd !== "undefined") ? pvExtra : null);
+      try { pvExtra.sig = sigFields(_bd); } catch (_) {}
+      send("pageview", pvExtra);
     }
-    setTimeout(function () { firePv(null); }, 700);
+    setTimeout(function () { if (!sent) { _bd = "timeout"; } firePv(null); }, 700);
     var url = null, dynImport = null;
     // Local copy first; else the file next to the DevDome endpoint; on a first-party endpoint (same origin as the page)
     // the DevDome CDN, never the site root (Codex round 7).
-    var BOTD_CDN = "https://analytics.devdome.com/botd.js";
+    // M040 (20 Oct 2026): the detector lives on the neutral host as /b.js; next to a neutral endpoint (/v) it is /b.js too.
+    var BOTD_CDN = "https://a.devdome.com/b.js";
     try {
       if (BOTD_URL) url = new URL(BOTD_URL, location.href).href;
-      else { var apiOrigin = new URL(API, location.href).origin; url = (apiOrigin === location.origin) ? BOTD_CDN : new URL("/botd.js", API).href; }
+      else { var apiU = new URL(API, location.href); url = (apiU.origin === location.origin) ? BOTD_CDN : new URL(apiU.pathname === "/v" ? "/b.js" : "/botd.js", API).href; }
     } catch (_) { url = BOTD_CDN; }
     // new Function defers the import() syntax to runtime so ancient browsers that can't parse it
     // (and strict-CSP no-eval pages) fail HERE — caught, fail-open — never break the rest of track.js.
@@ -337,11 +409,12 @@
             var bv = r && r.bot;
             var isBot = (bv === true) || (bv && bv.result === "bad");
             var kind = (r && r.botKind) || (bv && bv.type) || "";
+            _bd = "ok";
             firePv({ bot: !!isBot, kind: String(kind || "") });
           })
-          .catch(function () { firePv(null); });
-      } catch (_) { firePv(null); }
-    }
+          .catch(function () { _bd = "blocked"; firePv(null); });
+      } catch (_) { _bd = "blocked"; firePv(null); }
+    } else { _bd = "unsupported"; }
   })();
 
   // --- human-interaction signal (the behavioral layer) ------------------------------------------
@@ -356,13 +429,58 @@
   ["pointerdown", "pointermove", "mousemove", "wheel", "scroll", "touchstart", "keydown"].forEach(function (evt) {
     window.addEventListener(evt, markInteract, { passive: true, capture: true });
   });
+  // Scroll depth (22 Oct 2026, goals item 19): the deepest point of the page the visitor has seen, as a percent
+  // of the page height, measured on scroll and once at load (a short page is 100 without scrolling). Rides
+  // the engagement ping as `sd`; the backend keeps the max per (session, page) and scroll-depth goals read it.
+  var _scrollPct = 0;
+  function measureScroll() {
+    try {
+      var de = document.documentElement, b = document.body;
+      var h = Math.max(de.scrollHeight || 0, b ? b.scrollHeight || 0 : 0);
+      var seen = (window.pageYOffset || de.scrollTop || 0) + (window.innerHeight || de.clientHeight || 0);
+      var pct = h > 0 ? Math.round(100 * seen / h) : 0;
+      if (pct > _scrollPct) _scrollPct = Math.min(100, pct);
+    } catch (e) {}
+  }
+  window.addEventListener("scroll", measureScroll, { passive: true });
+  setTimeout(measureScroll, 1000);
+  // Mouse path shape (2026-10-20, closed-vendor bot study item 1): CDP-driven automation dispatches
+  // mousemove events that ARE isTrusted, so the boolean above passes them; what it cannot fake cheaply
+  // is a human path, which curves and stutters. The first 60 trusted mousemoves are kept as (t, x, y)
+  // and reduced at flush time to three small numbers that ride the engagement ping as `mk`:
+  // points, straightness (end-to-end distance over path length, 0-100; a scripted path is ~100) and
+  // the timing irregularity (coefficient of variation of the gaps, 0-255; a scripted path is ~0).
+  // No coordinates leave the page. Measurement only on the server until the numbers say more.
+  var _mp = [], _MP_MAX = 60;
+  window.addEventListener("mousemove", function (e) {
+    if (!e || !e.isTrusted || _mp.length >= _MP_MAX) return;
+    _mp.push([Date.now(), e.clientX, e.clientY]);
+  }, { passive: true, capture: true });
+  function mouseShape() {
+    var n = _mp.length;
+    if (n < 2) return n ? [n, 0, 0] : null;
+    var path = 0, gaps = [], i;
+    for (i = 1; i < n; i++) {
+      var dx = _mp[i][1] - _mp[i - 1][1], dy = _mp[i][2] - _mp[i - 1][2];
+      path += Math.sqrt(dx * dx + dy * dy);
+      gaps.push(_mp[i][0] - _mp[i - 1][0]);
+    }
+    var ex = _mp[n - 1][1] - _mp[0][1], ey = _mp[n - 1][2] - _mp[0][2];
+    var straight = path > 0 ? Math.round(100 * Math.sqrt(ex * ex + ey * ey) / path) : 0;
+    var mean = 0, v = 0;
+    for (i = 0; i < gaps.length; i++) mean += gaps[i];
+    mean = mean / gaps.length;
+    for (i = 0; i < gaps.length; i++) v += (gaps[i] - mean) * (gaps[i] - mean);
+    var cv = mean > 0 ? Math.round(100 * Math.sqrt(v / gaps.length) / mean) : 0;
+    return [n, Math.min(100, straight), Math.min(255, cv)];
+  }
 
   // engaged time (dwell): accumulate visible time on this page, report cumulative seconds on
   // hide/unload via beacon. Multiple sends per page are fine — the backend takes the max per
   // (session, page), so a hide→show→leave cycle never double-counts.
   // Cap dwell at 30 min: a tab left open for hours (a "zombie" session) must not keep heart-beating
   // forever — that inflates engagement counts and average session duration. Past the cap we stop.
-  var _eng = 0, _t0 = Date.now(), _lastEng = 0, _lastInt = false, _ENG_CAP = 1800;
+  var _eng = 0, _t0 = Date.now(), _lastEng = 0, _lastInt = false, _lastSd = 0, _ENG_CAP = 1800;
   function flushEngaged() {
     var total = _eng + (document.visibilityState === "visible" ? (Date.now() - _t0) : 0);
     var secs = Math.min(Math.round(total / 1000), _ENG_CAP);
@@ -372,7 +490,7 @@
     // `interacted:true` (first input after the last heartbeat), and dropping it on a same-second
     // rounding tie would let the idle-proxy sweep bot a real visitor.
     // `interacted` rides the ping so the backend can tell a real visit (input happened) from an idle bot.
-    if (secs >= 1 && (secs !== _lastEng || _interacted !== _lastInt)) { _lastEng = secs; _lastInt = _interacted; send("engagement", { engaged_seconds: secs, interacted: _interacted }, true); }
+    if (secs >= 1 && (secs !== _lastEng || _interacted !== _lastInt || _scrollPct !== _lastSd)) { _lastEng = secs; _lastInt = _interacted; measureScroll(); _lastSd = _scrollPct; var mk = mouseShape(); var eng = { engaged_seconds: secs, interacted: _interacted, sd: _scrollPct }; if (mk) eng.mk = mk; send("engagement", eng, true); }
     if (secs >= _ENG_CAP) { clearInterval(_hb); }
   }
   document.addEventListener("visibilitychange", function () {
@@ -422,14 +540,14 @@
 
   // 404 detection (Astro/React apps that render not-found pages should set <meta name="page-status" content="404">)
   var statusMeta = document.querySelector('meta[name="page-status"]');
-  if (statusMeta && statusMeta.getAttribute("content") === "404") send("404_hit");
+  if (statusMeta && statusMeta.getAttribute("content") === "404") send("custom", { event_name: "404" });
 
   // search submit
   document.addEventListener("submit", function (e) {
     var f = e.target;
     if (!f || !f.querySelector) return;
     var inp = f.querySelector('input[type="search"], input[name="q"], input[name="query"]');
-    if (CLICKS && inp && inp.value) send("search", { query: String(inp.value).slice(0, 200) });
+    if (CLICKS && inp && inp.value) send("custom", { event_name: "search" }); // the query text is never sent (personal)
   }, true);
 
   // Transit/redirect cloaking slug: /go//i//p//r//check//price//amazon/<ASIN>. These 302 the visitor
@@ -438,6 +556,20 @@
   // deployment logs the hop server-side, so a client send double-counted each buy click (one click =
   // redirect via=click + the server hop row, both counted as clicks).
   var TRANSIT_SLUG = /^\/(?:go|i|p|r|check|price|amazon|link)\/(B[0-9A-Z]{9}|[0-9]{9}[0-9X])\/?$/i;
+  // File downloads (owner 26 Oct 2026, item 20b): a link whose path ends in one of these is a download.
+  var DOWNLOAD_RE = /\.(pdf|zip|rar|7z|gz|tgz|tar|dmg|pkg|exe|msi|apk|deb|rpm|doc|docx|xls|xlsx|csv|ppt|pptx|key|odt|ods|odp|rtf|txt|epub|mobi|mp3|wav|wma|m4a|ogg|flac|midi|mid|mp4|mov|avi|mpeg|mpg|wmv|mkv|webm|psd|ai|eps|svgz|ics|vcf)$/i;
+
+  // Form submissions (owner 27 Oct 2026, queue 5): every submit of a <form> is the custom event "form_submit"
+  // with the form's id, name or action path as the label (Events tab, "Form submissions"). Field values are
+  // never read. The site search form is skipped: its submit is already the "search" event above.
+  document.addEventListener("submit", function (e) {
+    var f = e.target;
+    if (!f || !f.tagName || String(f.tagName).toUpperCase() !== "FORM") return;
+    try { if (f.getAttribute("role") === "search" || f.querySelector('input[name="s"]')) return; } catch (_) {}
+    var label = f.getAttribute("id") || f.getAttribute("name") || "";
+    if (!label) { try { label = new URL(f.getAttribute("action") || location.href, location.href).pathname; } catch (_) { label = location.pathname; } }
+    send("custom", { event_name: "form_submit", target_url: String(label).slice(0, 200) }, true);
+  }, true);
 
   // click delegation — count EVERY outbound click (amazon OR any other external/affiliate link,
   // e.g. a transit domain like fitnesswares.com/i/<asin>). Same-site links are internal navigation.
@@ -464,14 +596,13 @@
       // drop, which silently loses the click. The navigation is the reliable counter → one row, no dup.
       try {
         var dh = a.getAttribute("href") || "";
-        var du = new URL(dh, location.href); // same-origin /dd-go only: never hand the ids to another host (DeepSeek round 9)
-        if (du.origin === location.origin && /^\/dd-go(\/|$)/.test(du.pathname)) {
-          var q = du.searchParams, before = du.href; // parsed: the fields land in the query, never behind a #fragment (DeepSeek round 10)
-          if (!q.has("sid") && SID && VID) { q.set("sid", SID); q.set("vid", VID); } // cookieless: no ids at all, never the string "null"
-          if (!q.has("b")) { q.set("b", DEV.browser); q.set("o", DEV.os); q.set("d", DEV.device_type); }
-          if (navigator.webdriver === true && !q.has("wd")) q.set("wd", "1");
-          if (ACCOUNT && !q.has("ac")) q.set("ac", ACCOUNT);
-          if (du.href !== before) a.setAttribute("href", du.href);
+        if (dh.indexOf("/dd-go") !== -1 && dh.indexOf("?") !== -1) {
+          var add = "";
+          if (!/[?&]sid=/.test(dh) && SID && VID) add += "&sid=" + encodeURIComponent(SID) + "&vid=" + encodeURIComponent(VID); // cookieless: no ids at all, never the string "null"
+          if (!/[?&]b=/.test(dh))   add += "&b=" + encodeURIComponent(DEV.browser) + "&o=" + encodeURIComponent(DEV.os) + "&d=" + encodeURIComponent(DEV.device_type);
+          if (navigator.webdriver === true && !/[?&]wd=/.test(dh)) add += "&wd=1";
+          if (ACCOUNT && !/[?&]ac=/.test(dh)) add += "&ac=" + encodeURIComponent(ACCOUNT);
+          if (add) a.setAttribute("href", dh + add);
         }
       } catch (_) {}
       return;
@@ -486,30 +617,77 @@
     var slugM = null;
     try { slugM = TRANSIT_SLUG.exec((u && u.pathname) || ""); } catch (_) {}
     if (slugM) return;
-    var isAmazon = amazonHost(url) || a.hasAttribute("data-amazon"); // the HOST, both ends bounded: amazon.com.evil.com is not Amazon (DeepSeek round 7)
-    // Exclude social-share / sharing widgets (facebook, x, reddit, whatsapp, …) — those are not buy clicks.
-    var isShare = /facebook\.|fb\.me|twitter\.|\/\/x\.com|linkedin\.|instagram\.|pinterest\.|reddit\.|redd\.it|tumblr\.|whatsapp|wa\.me|t\.me|telegram|getpocket|flipboard|mix\.com|vk\.com|threads\.net|tiktok\.|youtube\.|youtu\.be|sharer|\/intent\/|share-offsite|[?&]url=|\/submit\?|[?&]text=/i.test(url);
-
-    if (isAmazon) {
-      // A real buy/affiliate exit. amazon_outbound_click is the event the dashboard counts as a
-      // buy click; via:'click' = a real press. Transit-domain exits (fitnesswares.com/i/<asin>)
-      // are owned by their server hop (slug return above). Other outbound links (a blogroll, a
-      // staging host) are NOT buy clicks — they used to be sent as amazon_outbound_click and
-      // inflated Clicks/CTR with non-buy exits (2026-07-21); they are no longer recorded.
-      // amazon_button_click dropped too: it double-rowed every direct Amazon click for no reader.
+    // File downloads (item 20b): counted as the custom event "download" with the file URL (Events tab,
+    // "File downloads"). An outbound file link still counts as an outbound click below; a same-site file
+    // link is a download, not an internal navigation.
+    var isFile = false;
+    try { isFile = DOWNLOAD_RE.test((u && u.pathname) || ""); } catch (_) {}
+    if (isFile) {
+      send("custom", { event_name: "download", target_url: url }, true);
+      if (!outbound) return;
+    }
+    // ⛔ HARD RULE (owner 2026-08-14): EVERY outbound click is counted, always —
+    // amazon or not, social or not. Internal clicks stay internal_click and are
+    // never part of the Clicks metric. This REVERTS the 2026-07-21 "buy clicks
+    // only" narrowing. The wire event stays 'amazon_outbound_click' purely for
+    // continuity (60+ queries and all history count that name); asin is simply
+    // null on non-amazon links. Transit slugs and data-ddtarget links returned
+    // above — their server hop owns the click, so no double count.
+    if (outbound) {
       // Skip when the connector's inline first-party detector owns clicks (FP_CLICKS) — no double count.
       if (!FP_CLICKS && OUTBOUND) {
         send("amazon_outbound_click", { asin: asin, target_url: url, via: "click" }, true);
       }
-    } else if (!outbound) {
-      // Same-site target WITHOUT its query string or fragment: a logout nonce, a password-reset key or a
-      // magic-link token must never reach the analytics service (DeepSeek round 10; same rule as the
-      // server-side redirect stitching).
-      var clean = url;
-      try { clean = u.origin + u.pathname; } catch (_) { clean = url.split("#")[0].split("?")[0]; }
-      if (CLICKS) send("internal_click", { target_url: clean, via: "click" });
+    } else {
+      if (CLICKS) send("internal_click", { target_url: url, via: "click" });
     }
   }, true);
+
+  // --- JS / meta-refresh redirects = the page's EXIT LINK (owner 2026-10-15, brandbulb /go/backorder/:
+  // "the exit link must be counted by default if it's a hop, in the core of the analytics").
+  // A page that leaves by script (location.replace/assign/href) or <meta http-equiv=refresh> is a hop
+  // the click listener never sees: no anchor, no click. The Navigation API fires `navigate` for every
+  // document-initiated navigation BEFORE it commits, with the destination URL; a user's own link click
+  // is userInitiated and already counted above, so only script-initiated OUTBOUND navigations are
+  // sent here, as the same `redirect` event the server hops use (the dashboard then shows the page
+  // with "⇥ exit link N" and folds it into Clicks). Same-host moves are not exits. One send per page.
+  // Browsers without the Navigation API (Firefox < 147, Safari < 18.4): meta refresh is still read
+  // from the DOM and sent on pagehide when no click happened; a plain location.replace there is lost.
+  (function () {
+    if (!OUTBOUND) return;
+    var sentExit = false, lastClickUrl = "", lastClickAt = 0;
+    document.addEventListener("click", function (e) {
+      var a = e.target && e.target.closest ? e.target.closest("a") : null;
+      if (!a) return;
+      try { lastClickUrl = new URL(a.getAttribute("href") || "", location.href).href; lastClickAt = Date.now(); } catch (_) {}
+    }, true);
+    function outboundUrl(href) {
+      try { var u = new URL(href, location.href); return (/^https?:$/.test(u.protocol) && u.host && u.host !== location.host) ? u.href : ""; } catch (_) { return ""; }
+    }
+    function exit(url) {
+      if (sentExit || !url) return;
+      if (url === lastClickUrl && Date.now() - lastClickAt < 2000) return; // the click listener owns it
+      sentExit = true;
+      send("redirect", { target_url: url, via: "js", capture: "client-redirect" }, true);
+    }
+    var metaUrl = "";
+    try {
+      var m = document.querySelector('meta[http-equiv="refresh" i]');
+      var mm = m && /url\s*=\s*['"]?([^'"]+)/i.exec(m.getAttribute("content") || "");
+      if (mm) metaUrl = outboundUrl(mm[1].trim());
+    } catch (_) {}
+    if (window.navigation && typeof window.navigation.addEventListener === "function") {
+      window.navigation.addEventListener("navigate", function (e) {
+        try {
+          if (e.userInitiated || e.formData || e.downloadRequest || e.hashChange) return;
+          if (e.navigationType !== "push" && e.navigationType !== "replace") return;
+          exit(outboundUrl(e.destination && e.destination.url));
+        } catch (_) {}
+      });
+    } else if (metaUrl) {
+      window.addEventListener("pagehide", function () { if (Date.now() - lastClickAt > 2000) exit(metaUrl); });
+    }
+  })();
 
   // ad click (heuristic): clicks INSIDE a cross-origin ad iframe can't be read, but clicking one
   // blurs the window and makes that iframe document.activeElement. If the cursor is over it, we
@@ -539,10 +717,32 @@
       var now = Date.now(); if (now - _lastAd < 1000) return; _lastAd = now;
       var src = el.getAttribute("src") || el.src || "", host = "ad";
       try { host = new URL(src, location.href).host || "ad"; } catch (_) {}
-      if (CLICKS) send("ad_click", { target_url: host, via: "ad" }, true);
+      if (CLICKS) send("custom", { event_name: "ad_click", target_url: host, via: "ad" }, true);
     }, 0);
   });
 
+  // Custom events (2026-10-09): the site's own code calls dd('event', 'signup') and the dashboard's
+  // Events tab lists every name with humans / people / bots. Names are lower-cased, 1-40 chars of
+  // a-z 0-9 _ . - (the worker enforces the same rule); anything else is ignored here, not sent.
+  function customEvent(name) {
+    if (typeof name !== "string") return false; // the server takes strings only; never coerce a number or object
+    var n = name.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_.-]{0,39}$/.test(n)) return false;
+    send("custom", { event_name: n });
+    return true;
+  }
+  // The short alias is installed ONLY when the page has no `dd` of its own (Codex r1: a site's
+  // existing global, its properties and its own "event" command must not be hijacked);
+  // __traffic.event(name) works on every page regardless.
+  if (typeof window.dd === "undefined") {
+    window.dd = function (cmd, arg) { return cmd === "event" ? customEvent(arg) : false; };
+  }
   // expose for the mobile handler module
-  window.__traffic = { send: send, DEV: DEV, SITE: SITE, API: API };
+  window.__traffic = { send: send, event: customEvent, DEV: DEV, SITE: SITE, API: API };
+  }
+  // 2026-10-19: a prerendered page (Chrome Speculation Rules; WordPress Speculative Loading prerenders
+  // by default since 6.8) runs scripts before anyone sees it. Nothing is sent and no dwell clock starts
+  // until the browser activates the page; a prerender the visitor never opens counts nothing.
+  if (document.prerendering) document.addEventListener("prerenderingchange", run, { once: true });
+  else run();
 })();

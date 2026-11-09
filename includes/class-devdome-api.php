@@ -153,6 +153,18 @@ class DEVDALYT_API {
 		if ( '' === $site_id ) {
 			return;
 		}
+		// Security review 2026-10-19 (A4): one counter row, at most 60 server-side bot reports a minute per site;
+		// past that the hits are not reported (the Bots figure is a sample, not a flood a scripted client can mint).
+		$minute = (int) floor( time() / 60 );
+		$b      = get_transient( 'devdalyt_botrep_budget' );
+		if ( ! is_array( $b ) || ! isset( $b['m'], $b['n'] ) || (int) $b['m'] !== $minute ) {
+			$b = array( 'm' => $minute, 'n' => 0 );
+		}
+		if ( (int) $b['n'] >= 60 ) {
+			return;
+		}
+		$b['n'] = (int) $b['n'] + 1;
+		set_transient( 'devdalyt_botrep_budget', $b, 120 );
 
 		// Note: the site_token is intentionally NOT sent here. Bot-visit ingest is identified by
 		// site_id/site_domain like every other tracker event; the token only gates the private
@@ -166,7 +178,7 @@ class DEVDALYT_API {
 			'site_domain' => $site_id,
 			'url'         => home_url( $path ),
 			'path'        => $path,
-			'user_agent'  => isset( $_SERVER['HTTP_USER_AGENT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ) : '',
+			'user_agent'  => isset( $_SERVER['HTTP_USER_AGENT'] ) ? substr( sanitize_text_field( wp_unslash( $_SERVER['HTTP_USER_AGENT'] ) ), 0, 500 ) : '', // capped like the page tag payload (A4)
 			'bot_name'    => isset( $bot['name'] ) ? sanitize_text_field( $bot['name'] ) : '',
 			'bot_type'    => isset( $bot['type'] ) ? sanitize_text_field( $bot['type'] ) : 'unknown_bot',
 			'is_known_bot'=> true,
@@ -240,6 +252,42 @@ class DEVDALYT_API {
 			'last_event_at'       => isset( $data['last_event_at'] ) ? (string) $data['last_event_at'] : '',
 			'period_days'         => $days,
 		);
+	}
+
+	/**
+	 * The wp-admin read (20 Oct 2026, M140): the same tiles as get_stats() plus the top pages and per-path views
+	 * the worker answers on the same call. Raw decoded body, or null when the read failed (callers say
+	 * "unavailable", never zero).
+	 *
+	 * @param int      $days  Window in days.
+	 * @param int      $top   Top pages wanted (0-20).
+	 * @param string[] $paths Reporting paths for the Posts list (max 100).
+	 * @return array<string,mixed>|null
+	 */
+	public function get_wp_stats( $days = 7, $top = 0, $paths = array() ) {
+		$endpoint = (string) get_option( 'devdalyt_stats_endpoint', DEVDALYT_DEFAULT_STATS_ENDPOINT );
+		$site     = (string) get_option( 'devdcorev1_site_id', '' );
+		$token    = (string) get_option( 'devdcorev1_site_token', '' );
+		if ( '' === $site || '' === $token ) {
+			return null;
+		}
+		$body = array( 'site' => $site, 'days' => max( 1, min( 365, (int) $days ) ), 'site_token' => $token );
+		if ( (int) $top > 0 ) {
+			$body['top'] = min( 20, (int) $top );
+		}
+		if ( ! empty( $paths ) ) {
+			$body['paths'] = array_slice( array_values( (array) $paths ), 0, 100 );
+		}
+		$resp = wp_remote_post( $endpoint, array(
+			'timeout' => 12,
+			'headers' => array( 'Content-Type' => 'application/json' ),
+			'body'    => wp_json_encode( $body ),
+		) );
+		if ( is_wp_error( $resp ) || 200 !== (int) wp_remote_retrieve_response_code( $resp ) ) {
+			return null;
+		}
+		$data = json_decode( wp_remote_retrieve_body( $resp ), true );
+		return is_array( $data ) ? $data : null;
 	}
 
 	/** Technical-only status payload (no user/content data). */

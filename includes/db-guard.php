@@ -126,6 +126,23 @@ function devdalyt_connect_cap() {
 	return function_exists( 'devdcorev1_connect_cap' ) ? (string) devdcorev1_connect_cap() : 'manage_options';
 }
 
+/**
+ * Who may open the Analytics screen and read /stats (1.1.8): administrators, plus logged-in users whose role is
+ * ticked under Settings > "Stats visible to". Those users see the Overview tiles only; Settings, connecting,
+ * the account and the DevDome dashboard link stay with manage_options.
+ */
+function devdalyt_can_view_stats() {
+	if ( current_user_can( 'manage_options' ) ) {
+		return true;
+	}
+	$user = function_exists( 'wp_get_current_user' ) ? wp_get_current_user() : null;
+	if ( ! $user || ! $user->exists() ) {
+		return false;
+	}
+	$allowed = array_map( 'strval', (array) get_option( 'devdalyt_stats_roles', array() ) );
+	return (bool) array_intersect( (array) $user->roles, $allowed );
+}
+
 /** REST boundary: the ONE success answer. A failed window answers a 500 WP_Error instead. */
 function devdalyt_rest_success( $data ) {
 	if ( devdalyt_db_guard_active() ) {

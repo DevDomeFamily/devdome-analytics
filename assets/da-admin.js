@@ -69,12 +69,13 @@
 	// Sticky footer: save the Excluded roles list (the tracking switches save themselves on change).
 	var saveBtn = document.getElementById( 'da-save' );
 	if ( saveBtn ) { saveBtn.addEventListener( 'click', function () {
-		var roles = [];
+		var roles = [], statsRoles = [];
 		app.querySelectorAll( '[data-role]' ).forEach( function ( cb ) { if ( cb.checked ) { roles.push( cb.getAttribute( 'data-role' ) ); } } );
+		app.querySelectorAll( '[data-stats-role]' ).forEach( function ( cb ) { if ( cb.checked ) { statsRoles.push( cb.getAttribute( 'data-stats-role' ) ); } } );
 		saveBtn.disabled = true;
-		call( 'settings', 'POST', { excluded_roles: roles } ).then( function ( r ) {
+		call( 'settings', 'POST', { excluded_roles: roles, stats_roles: statsRoles } ).then( function ( r ) {
 			saveBtn.disabled = false;
-			if ( ! r || ! r.ok || ! r.data || r.data.ok !== true ) { fail( why( r, 'The excluded roles could not be saved.' ), 'Analytics settings: excluded roles' ); return; }
+			if ( ! r || ! r.ok || ! r.data || r.data.ok !== true ) { fail( why( r, 'The role settings could not be saved.' ), 'Analytics settings: roles' ); return; }
 			var n = document.getElementById( 'da-saved-note' );
 			if ( n ) { n.style.display = ''; setTimeout( function () { n.style.display = 'none'; }, 2500 ); }
 		} ).catch( function ( e ) { saveBtn.disabled = false; fail( 'The excluded roles could not be saved (' + ( e && e.message ? e.message : 'request failed' ) + ').', 'Analytics settings: excluded roles' ); } );

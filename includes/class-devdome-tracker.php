@@ -34,7 +34,9 @@ class DEVDALYT_Tracker {
 		if ( $fp && $path === self::endpoint_request_path( $fp['ep'] ) ) {
 			$this->relay_tracker_event();
 		}
-		if ( self::endpoint_request_path( '/dd-e' ) !== $path ) {
+		// 21 Oct 2026 (ad-block study): the click beacon rides a per-site RANDOM path like the event relay;
+		// '/dd-e' stays accepted for pages cached before the change and for a site whose option write was refused.
+		if ( self::endpoint_request_path( self::click_path( false ) ) !== $path && self::endpoint_request_path( '/dd-e' ) !== $path ) {
 			return;
 		}
 		$method = isset( $_SERVER['REQUEST_METHOD'] ) ? strtoupper( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_METHOD'] ) ) ) : '';
@@ -146,7 +148,7 @@ class DEVDALYT_Tracker {
 		wp_remote_post( $endpoint, array(
 			'body'     => $body,
 			'headers'  => $headers,
-			'timeout'  => 4,
+			'timeout'  => 2, // security review 2026-10-19 (A2): 4 s per beacon let one client hold PHP workers while the ingest was slow
 			'blocking' => true, // the browser beacon is fire-and-forget; block here so we never drop the forward
 		) );
 		nocache_headers();
@@ -224,7 +226,7 @@ class DEVDALYT_Tracker {
 	/** Delete this guard's expired transient pairs (the value row and its timeout row), nothing else. */
 	public static function dde_rate_sweep() {
 		global $wpdb;
-		$like = $wpdb->esc_like( '_transient_timeout_devdalyt_dde_' ) . '%';
+		$like = $wpdb->esc_like( '_transient_timeout_devdalyt_dd%_' ) . '%';
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- scoped sweep of this plugin's own expired transients, the way core's delete_expired_transients() works.
 		$wpdb->query( $wpdb->prepare(
 			"DELETE a, b FROM {$wpdb->options} a, {$wpdb->options} b
@@ -236,13 +238,53 @@ class DEVDALYT_Tracker {
 		) );
 	}
 
-	/** The address a relay's flood guard keys on: the Cloudflare header counts only when Cloudflare delivered the request. */
+	/**
+	 * The address a relay's flood guard keys on (security review 2026-10-19, A2): the same proxy-aware
+	 * client address the relay forwards (visitor_ip), so a site behind a local reverse proxy limits per
+	 * visitor, not every visitor at once; an IPv6 visitor is keyed on the /64 (one household, one key).
+	 */
 	private static function limiter_ip() {
+		$ip = self::visitor_ip();
+		if ( false !== filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6 ) ) {
+			$packed = @inet_pton( $ip );
+			if ( false !== $packed && 16 === strlen( $packed ) ) {
+				return inet_ntop( substr( $packed, 0, 8 ) . str_repeat( "\0", 8 ) ) . '/64';
+			}
+		}
+		return $ip;
+	}
+
+	/**
+	 * The visitor's address as the relay believes it (security review 2026-10-19, A1): CF-Connecting-IP
+	 * only when Cloudflare delivered the request; X-Forwarded-For only when a LOCAL reverse proxy
+	 * terminated the connection (REMOTE_ADDR loopback / private), walked from the RIGHT to the first
+	 * public hop (proxies append, so the leftmost entry is whatever the client typed); otherwise
+	 * REMOTE_ADDR. The shared library resolves it; without the library the connection address is used.
+	 */
+	private static function visitor_ip() {
 		$remote = isset( $_SERVER['REMOTE_ADDR'] ) ? trim( sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) ) : '';
 		if ( self::ip_is_cloudflare( $remote ) && ! empty( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ) {
 			$cf = filter_var( trim( sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ) ), FILTER_VALIDATE_IP );
 			if ( false !== $cf ) {
 				return $cf;
+			}
+		}
+		if ( function_exists( 'devdcorev1_client_ip' ) ) {
+			$ip = devdcorev1_client_ip( '', true );
+			if ( '' !== $ip ) {
+				return $ip;
+			}
+		} elseif ( '' !== $remote && false === filter_var( $remote, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE )
+			&& ! empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
+			// Same walk without the library: from the right, skip the internal hops, take the first public address.
+			$hops = array_reverse( array_map( 'trim', explode( ',', sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) ) ) );
+			foreach ( $hops as $hop ) {
+				if ( false === filter_var( $hop, FILTER_VALIDATE_IP ) ) {
+					break; // a malformed hop: refuse the chain rather than guess
+				}
+				if ( false !== filter_var( $hop, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
+					return $hop;
+				}
 			}
 		}
 		return $remote;
@@ -302,6 +344,7 @@ class DEVDALYT_Tracker {
 			'target_url'  => $url( 'target_url' ),
 			'via'         => 'click',
 			'asin'        => '' !== $asin ? $asin : null,
+			'adb'         => true === DEVDALYT_Rest::to_bool( isset( $raw['adb'] ) ? $raw['adb'] : false ) ? 1 : 0,
 		);
 		// On a first-party site the clicks ride this lane while pageviews ride the fp relay —
 		// tag them too, or the "visitors recovered" metric under-counts and can never be
@@ -338,18 +381,10 @@ class DEVDALYT_Tracker {
 			}
 		}
 		// Forward the REAL visitor IP too — without it the ingest hashes OUR server IP, collapsing
-		// every relayed event onto one ip_hash (wrong geo, broken per-visitor identity).
-		$vip = '';
-		if ( $via_cf && ! empty( $_SERVER['HTTP_CF_CONNECTING_IP'] ) ) {
-			$vip = sanitize_text_field( wp_unslash( $_SERVER['HTTP_CF_CONNECTING_IP'] ) );
-		} elseif ( '' !== $remote && false === filter_var( $remote, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE )
-			&& ! empty( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) {
-			$parts = explode( ',', sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) );
-			$vip   = trim( $parts[0] );
-		}
-		if ( '' === $vip ) {
-			$vip = $remote;
-		}
+		// every relayed event onto one ip_hash (wrong geo, broken per-visitor identity). Security review
+		// 2026-10-19 (A1): behind a local proxy the chain is walked from the right (visitor_ip), never the
+		// leftmost entry the client typed, which used to pick the stored geo/ASN and dodge IP rules.
+		$vip = self::visitor_ip();
 		if ( '' !== $vip && filter_var( $vip, FILTER_VALIDATE_IP ) ) {
 			$data['ip'] = $vip;
 		}
@@ -426,6 +461,55 @@ class DEVDALYT_Tracker {
 	 * @param bool $create Generate + persist the names when missing.
 	 * @return array{ep:string,dir:string,file:string}|null
 	 */
+	/**
+	 * The same-origin click-beacon path. Per-site random (21 Oct 2026: '/dd-e' was a fixed name every
+	 * blocklist could carry, the ad-block study's finding), created once on the first page render.
+	 * '/dd-e' is the answer when the row is missing and may not be written, and the router accepts
+	 * it alongside the random one, so nothing a cached page still beacons to is lost.
+	 *
+	 * @param bool $create Generate + persist the name when missing.
+	 * @return string Site-relative path, e.g. '/3fa9c1b27e04'.
+	 */
+	/** The per-site name of the inline config global and the tracker script handle (29 Oct 2026). A fixed
+	 *  `window.__DDCFG` / `id="devdalyt-tracker-js"` is one block-list text rule away from breaking every site;
+	 *  a random 12-letter name per site is not. track.js finds it through the tag's data-c attribute and still
+	 *  reads window.__DDCFG for older plugin versions. */
+	public static function cfg_name() {
+		$n = get_option( 'devdalyt_cfg_name', '' );
+		if ( is_string( $n ) && preg_match( '/^[a-z]{12}$/', $n ) ) {
+			return $n;
+		}
+		$n = '';
+		for ( $i = 0; $i < 12; $i++ ) {
+			$n .= chr( 97 + random_int( 0, 25 ) );
+		}
+		return devdalyt_option_write( 'devdalyt_cfg_name', $n ) ? $n : '__DDCFG';
+	}
+
+	public static function click_path( $create ) {
+		$p = get_option( 'devdalyt_click_path', '' );
+		if ( is_string( $p ) && preg_match( '/^\/[a-f0-9]{12}$/', $p ) ) {
+			return $p;
+		}
+		if ( ! $create ) {
+			return '/dd-e';
+		}
+		$p = '/' . bin2hex( random_bytes( 6 ) );
+		return devdalyt_option_write( 'devdalyt_click_path', $p ) ? $p : '/dd-e';
+	}
+
+	/**
+	 * The bot-detector file name inside the random first-party folder: derived from the folder's own
+	 * random name, so it is per-site random without another option row ('botd.js' was a fixed name a
+	 * blocklist could target, 21 Oct 2026). Uninstall removes this name AND the old 'botd.js'.
+	 *
+	 * @param string $dir The random folder name (fp_paths()['dir']).
+	 * @return string e.g. '9c2e51a0.js'.
+	 */
+	public static function fp_botd_name( $dir ) {
+		return substr( md5( 'botd:' . (string) $dir ), 0, 8 ) . '.js';
+	}
+
 	public static function fp_paths( $create ) {
 		$p = get_option( 'devdalyt_fp_paths', null );
 		// Shape-validated where they are USED, not just at uninstall: these names become a
@@ -538,9 +622,12 @@ class DEVDALYT_Tracker {
 	}
 
 	/** Tear down the refresh cron (called when the switch turns OFF). The static file may
-	 *  stay — it is inert without the enqueue and is replaced on the next provision. */
+	 *  stay — it is inert without the enqueue and is replaced on the next provision.
+	 *  @return bool true when no refresh event is left (Codex design item, 25 Oct 2026: a cleanup that did not land
+	 *  used to be reported as success by the settings save). The callback exits on its own while the feature is off. */
 	public static function fp_unschedule() {
 		wp_clear_scheduled_hook( 'devdalyt_fp_refresh' ); // every instance, not only the earliest one (Codex 1.1.5 round 1)
+		return false === wp_next_scheduled( 'devdalyt_fp_refresh' );
 	}
 
 	/**
@@ -603,11 +690,18 @@ class DEVDALYT_Tracker {
 			return self::fp_script_url() !== '';
 		}
 		$up  = wp_get_upload_dir();
-		$dir = trailingslashit( $up['basedir'] ) . $p['dir'];
+		// Containment BEFORE anything is created (Codex design item, 25 Oct 2026): the uploads folder must
+		// already exist and resolve; the random folder is then built from the RESOLVED uploads path, so the
+		// mkdir below can only ever land inside it. Nothing resolvable = nothing written, CDN tag instead.
+		$real_base = is_link( $up['basedir'] ) ? false : realpath( $up['basedir'] );
+		if ( ! $real_base || ! is_dir( $real_base ) ) {
+			return self::fp_script_url() !== '';
+		}
+		$dir = trailingslashit( $real_base ) . $p['dir'];
 		$dst = trailingslashit( $dir ) . $p['file'];
 		// Never write through a link (review 2026-09-11): a linked folder or file at the random name
 		// would let the copy land outside uploads. Degrade to the CDN tag instead.
-		if ( is_link( $up['basedir'] ) || is_link( $dir ) || is_link( $dst ) ) {
+		if ( is_link( $dir ) || is_link( $dst ) ) {
 			return self::fp_script_url() !== '';
 		}
 		if ( $wp_filesystem->exists( $dst ) && md5( (string) $wp_filesystem->get_contents( $dst ) ) === md5( $js ) ) {
@@ -617,11 +711,10 @@ class DEVDALYT_Tracker {
 		if ( ! wp_mkdir_p( $dir ) ) {
 			return false;
 		}
-		// Canonical containment (review 2026-09-11 round 2): whatever links sit above uploads, the
-		// resolved destination must still be inside the resolved uploads folder.
-		$real_dir  = realpath( $dir );
-		$real_base = realpath( $up['basedir'] );
-		if ( ! $real_dir || ! $real_base || 0 !== strpos( trailingslashit( $real_dir ), trailingslashit( $real_base ) ) ) {
+		// Canonical containment re-checked after the mkdir (review 2026-09-11 round 2): the folder that now
+		// exists must be exactly the one built from the resolved uploads path (a link raced in = refuse).
+		$real_dir = realpath( $dir );
+		if ( ! $real_dir || is_link( $dir ) || 0 !== strpos( trailingslashit( $real_dir ), trailingslashit( $real_base ) ) ) {
 			return self::fp_script_url() !== '';
 		}
 		// Atomic swap: write a sibling temp file, verify its bytes, then move it over the live copy.
@@ -649,7 +742,7 @@ class DEVDALYT_Tracker {
 	 */
 	private static function fp_copy_botd( $fs, $dir ) {
 		$src = DEVDALYT_DIR . 'assets/botd.js';
-		$dst = trailingslashit( $dir ) . 'botd.js';
+		$dst = trailingslashit( $dir ) . self::fp_botd_name( basename( $dir ) );
 		// Its own containment proof (DeepSeek round 7): the "already current" fast path of fp_refresh_script() reaches
 		// this before the tracker's realpath() check, and a linked ancestor must never steer this write either.
 		$up        = wp_get_upload_dir();
@@ -692,11 +785,12 @@ class DEVDALYT_Tracker {
 		$p    = self::fp_paths( false );
 		$up   = wp_get_upload_dir();
 		$fdir = trailingslashit( $up['basedir'] ) . $p['dir'];
-		$file = trailingslashit( $fdir ) . 'botd.js';
+		$name = self::fp_botd_name( $p['dir'] );
+		$file = trailingslashit( $fdir ) . $name;
 		if ( is_link( $file ) || ! file_exists( $file ) || (int) @filesize( $file ) < 1024 ) {
 			return '';
 		}
-		return dirname( $script ) . '/botd.js';
+		return dirname( $script ) . '/' . $name;
 	}
 
 	/** URL of the local static script copy, or '' when it does not exist (degrade to CDN). */
@@ -768,15 +862,26 @@ class DEVDALYT_Tracker {
 		// clicks. Only with a persistent object cache — without one every transient is two
 		// wp_options writes PER EVENT, which costs more than the guard protects (the worker
 		// has its own per-site limiter either way).
-		if ( wp_using_ext_object_cache() ) {
-			$ip   = self::limiter_ip();
-			$key  = 'devdalyt_ddp_' . md5( $ip ) . '_' . (int) floor( time() / 60 );
-			$hits = (int) get_transient( $key );
-			if ( $hits >= 240 ) {
+		// Security review 2026-10-19 (A3): the guard runs on every host now, in the one-row-per-address shape /dd-e
+		// uses (a returning address reuses its row, expired rows are swept), so a host without an object cache no
+		// longer forwards every POST that passes the header check against the customer's billed allowance.
+		{
+			$ip     = self::limiter_ip();
+			$key    = 'devdalyt_ddp_' . md5( $ip );
+			$minute = (int) floor( time() / 60 );
+			$b      = get_transient( $key );
+			if ( ! is_array( $b ) || ! isset( $b['m'], $b['n'] ) || (int) $b['m'] !== $minute ) {
+				$b = array( 'm' => $minute, 'n' => 0 );
+			}
+			if ( (int) $b['n'] >= 240 ) {
 				status_header( 429 );
 				exit;
 			}
-			set_transient( $key, $hits + 1, 120 );
+			$b['n'] = (int) $b['n'] + 1;
+			set_transient( $key, $b, 120 );
+			if ( ! wp_using_ext_object_cache() && 1 === wp_rand( 1, 50 ) ) {
+				self::dde_rate_sweep();
+			}
 		}
 		// phpcs:ignore WordPress.Security.NonceVerification.Missing -- public stateless beacon, no form/state; body is validated below and the ingest re-validates and scores it.
 		$body = file_get_contents( 'php://input' );
@@ -899,6 +1004,9 @@ class DEVDALYT_Tracker {
 			// Event-specific extras, each individually bounded.
 			'engaged_seconds' => $num( 'engaged_seconds', 100000 ),
 			'interacted'      => true === DEVDALYT_Rest::to_bool( isset( $raw['interacted'] ) ? $raw['interacted'] : false ),
+			// Ad blocker seen on the device (track.js bait probe): without it the "visitors recovered" count can never
+			// rise on a first-party site, the relay used to drop the key (3 Nov 2026).
+			'adb'             => true === DEVDALYT_Rest::to_bool( isset( $raw['adb'] ) ? $raw['adb'] : false ) ? 1 : 0,
 			'query'           => $text( 'query', 200 ),
 			'host'            => $text( 'host', 100 ),
 			'transit_from'    => $text( 'transit_from', 100 ),
@@ -910,10 +1018,12 @@ class DEVDALYT_Tracker {
 			// Marks the event as delivered through this site's own domain, so the dashboard can
 			// report how many visitors first-party delivery recovered. Set by US, never the client.
 			'fp'              => true,
+			// Ad blocker detected on the device (track.js bait probe): 1/0, absent while the probe is still running.
+			'adb'             => isset( $raw['adb'] ) && null !== DEVDALYT_Rest::to_bool( $raw['adb'] ) ? ( DEVDALYT_Rest::to_bool( $raw['adb'] ) ? 1 : 0 ) : null,
 		);
 		// Drop empty-string/null extras so the forwarded body matches what track.js would have
 		// sent directly (the ingest treats absent and empty differently for some fields).
-		foreach ( array( 'source_marker', 'via', 'query', 'host', 'transit_from', 'transit_via', 'botd_kind', 'timezone', 'in_app' ) as $k ) {
+		foreach ( array( 'source_marker', 'via', 'query', 'host', 'transit_from', 'transit_via', 'botd_kind', 'timezone', 'in_app', 'adb' ) as $k ) {
 			if ( '' === $data[ $k ] || null === $data[ $k ] ) {
 				unset( $data[ $k ] );
 			}
@@ -976,7 +1086,7 @@ class DEVDALYT_Tracker {
 		// First-party beacon endpoint on THIS site's own domain. track.js posts the outbound-click here
 		// instead of the third-party tracker (so blockers can't drop it); the inline detector below is
 		// the no-track.js fallback. `fp` also tells track.js the inline detector owns clicks → no dupe.
-		$fp_endpoint = esc_url_raw( home_url( '/dd-e' ) );
+		$fp_endpoint = esc_url_raw( home_url( self::click_path( true ) ) );
 		// Escaping for a <script> context: JSON_HEX_* renders <, >, &, ' and " as \uXXXX, so no
 		// stored value can close the tag or break out of the literal. JS decodes them identically.
 		$js_esc = JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT;
@@ -985,14 +1095,16 @@ class DEVDALYT_Tracker {
 		// The version is the PLUGIN's: the tracker file is served by our CDN and is not
 		// versioned by us, but an unversioned enqueue is a Plugin Check warning and
 		// leaves a stale file cached in the browser across plugin upgrades.
-		wp_enqueue_script( 'devdalyt-tracker', $script_url, array(), DEVDALYT_VERSION, false );
+		$cfg_name = self::cfg_name(); // also the script handle, so the printed id="<handle>-js" is per site too
+		wp_enqueue_script( $cfg_name, $script_url, array(), DEVDALYT_VERSION, false );
 
 		// Config BEFORE the tag: the tag loads `async`, where document.currentScript is null at
 		// run time, so track.js cannot read its own data-* attributes. __DDCFG is the reliable
 		// source; the attributes stay for the dashboard ownership check and older track.js.
 		$botd_url = self::fp_botd_url(); // '' outside first-party mode: track.js loads the CDN copy
 		$cfg_js = sprintf(
-			'window.__DDCFG={site:%s,siteId:%s,account:%s,endpoint:%s,respectDnt:%s,cookieless:%s,clicks:%s,outbound:%s,fp:%s,ai:%s,botd:%s,debug:%s};',
+			'window.%s={site:%s,siteId:%s,account:%s,endpoint:%s,respectDnt:%s,cookieless:%s,clicks:%s,outbound:%s,fp:%s,ai:%s,botd:%s,debug:%s};',
+			$cfg_name,
 			wp_json_encode( $site_id, $js_esc ),
 			wp_json_encode( $site_id, $js_esc ),
 			wp_json_encode( $account_id, $js_esc ),
@@ -1006,19 +1118,20 @@ class DEVDALYT_Tracker {
 			wp_json_encode( $botd_url, $js_esc ), // local bot-detector copy in first-party mode, '' = the CDN file
 			get_option( 'devdalyt_debug_mode', false ) ? 'true' : 'false' // track.js logs every event it sends to the console (Codex round 8: the switch had no effect)
 		);
-		wp_add_inline_script( 'devdalyt-tracker', $cfg_js, 'before' );
+		wp_add_inline_script( $cfg_name, $cfg_js, 'before' );
 
 		// Outbound-click detector, attached AFTER the tag. wp_add_inline_script prints it in its
 		// OWN <script> block, so it still runs when an ad-blocker refuses the external src - which
 		// is the entire point of it: clicks stay counted when track.js never loads.
 		$dnt_on = ( 'true' === $dnt && ( '1' === ( isset( $_SERVER['HTTP_DNT'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_DNT'] ) ) : '' ) || '1' === ( isset( $_SERVER['HTTP_SEC_GPC'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_SEC_GPC'] ) ) : '' ) ) );
 		if ( 'true' === $outbound && ! $dnt_on ) {
-			wp_add_inline_script( 'devdalyt-tracker', $this->click_detector_js( $fp_endpoint, $site_id, $account_id, 'true' === $dnt, 'true' === $cookieless ), 'after' );
+			wp_add_inline_script( $cfg_name, $this->click_detector_js( $fp_endpoint, $site_id, $account_id, 'true' === $dnt, 'true' === $cookieless ), 'after' );
 		}
 
 		// data-account also lets the DevDome dashboard verify ownership by reading the live page.
 		$this->tag_attrs = array(
 			'data-cfasync'           => 'false', // stops Cloudflare Rocket Loader deferring the tag
+			'data-c'                 => $cfg_name, // track.js reads window[data-c] (async tag: no currentScript)
 			'data-site-id'           => $site_id,
 			'data-endpoint'          => $api_endpoint,
 			'data-click-tracking'    => $clicks,
@@ -1039,7 +1152,7 @@ class DEVDALYT_Tracker {
 
 	/** data-* and async are the two things wp_enqueue_script cannot set, so they go on here. */
 	public function tracker_tag( $tag, $handle, $src ) {
-		if ( 'devdalyt-tracker' !== $handle || ! $this->tag_attrs ) {
+		if ( self::cfg_name() !== $handle || ! $this->tag_attrs ) {
 			return $tag;
 		}
 		// Built by wp_get_script_tag(), not by concatenating a tag ourselves: core
@@ -1093,8 +1206,11 @@ class DEVDALYT_Tracker {
 var C=__DDCFG_JSON__,FP=C.fp,S=C.s;
 if(window.__ddClick)return;window.__ddClick=1;
 if(C.dnt&&(navigator.doNotTrack==='1'||window.doNotTrack==='1'||navigator.msDoNotTrack==='1'||navigator.globalPrivacyControl===true))return;
+// Cookieless (C.cl): the click carries NO id, like the tracker's pageviews, so the ingest derives the
+// same per-site daily identity for both and the click joins its visit (pipeline F3, 21 Oct 2026: 42 of 649
+// human clicks in 30 d rode a throwaway in-memory id and matched no pageview).
 var M={};function rnd(){return (self.crypto&&crypto.randomUUID)?crypto.randomUUID():(Date.now().toString(36)+Math.random().toString(36).slice(2));}
-function gid(k,sn){if(C.cl){return M[k]||(M[k]=rnd());}try{var st=window[sn];var v=st.getItem(k);if(!v){v=rnd();st.setItem(k,v);}return v;}catch(e){return M[k]||(M[k]=rnd());}}
+function gid(k,sn){try{var st=window[sn];var v=st.getItem(k);if(!v){v=rnd();st.setItem(k,v);}return v;}catch(e){return M[k]||(M[k]=rnd());}}
 var ua=navigator.userAgent||'';
 var os=/Windows/.test(ua)?'windows':/Mac OS/.test(ua)?'macos':/Android/.test(ua)?'android':/iPhone|iPad|iPod/.test(ua)?'ios':/Linux/.test(ua)?'linux':'other';
 var br=/Edg\//.test(ua)?'edge':/Firefox\//.test(ua)?'firefox':/Chrome\//.test(ua)?'chrome':(/Safari\//.test(ua)&&!/Chrome\//.test(ua))?'safari':'other';
@@ -1107,7 +1223,7 @@ var u;try{u=new URL(h,location.href);}catch(_){return;}
 // Same-host links (incl. /go/ and other transit slugs) are NOT beaconed: the server side of the
 // hop logs the redirect event itself — beaconing here double-counted every cloaked buy click.
 if(!u.host||u.host===location.host)return;if(SH.test(u.href))return;
-var p={event_type:'amazon_outbound_click',site_id:S,site_domain:S,account_id:C.ac||null,page_url:location.href,page_path:location.pathname+location.search,referrer:document.referrer||null,visitor_id:gid('td_vid','localStorage'),session_id:gid('td_sid','sessionStorage'),browser:br,os:os,device_type:dev,user_agent:ua,language:navigator.language,target_url:u.href,via:'click',asin:((a.getAttribute('data-asin')||'').toUpperCase())||null};
+var p={event_type:'amazon_outbound_click',site_id:S,site_domain:S,account_id:C.ac||null,page_url:location.href,page_path:location.pathname+location.search,referrer:document.referrer||null,visitor_id:C.cl?null:gid('td_vid','localStorage'),session_id:C.cl?null:gid('td_sid','sessionStorage'),browser:br,os:os,device_type:dev,user_agent:ua,language:navigator.language,target_url:u.href,via:'click',asin:((a.getAttribute('data-asin')||'').toUpperCase())||null};
 var b=JSON.stringify(p);
 try{if(navigator.sendBeacon){navigator.sendBeacon(FP,new Blob([b],{type:'text/plain;charset=UTF-8'}));}else{fetch(FP,{method:'POST',body:b,keepalive:true,mode:'same-origin'});}}catch(_){}
 },true);

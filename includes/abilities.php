@@ -241,7 +241,7 @@ function devdalyt_ability_update_settings( $input = array() ) {
 		$body[ $k ] = $b;
 	}
 	if ( ! empty( $body['first_party'] ) && ! DEVDALYT_Analytics::is_connected( false ) ) {
-		return new WP_Error( 'devdalyt_not_connected', __( 'First-party delivery needs a connected DevDome account (Pro and up). Use start-connect first.', 'devdome-analytics' ) );
+		return new WP_Error( 'devdalyt_not_connected', __( 'First-party delivery needs a connected DevDome account. Use start-connect first.', 'devdome-analytics' ) );
 	}
 	// Collecting MORE about visitors (a tracker on, a do-not-track rule off, a role no longer excluded) is
 	// a privacy decision the site owner makes, not the agent: confirm: true, like every DevDome ability that
@@ -368,10 +368,11 @@ function devdalyt_register_abilities() {
 		'dnt_admins'          => $bool( 'Do not track logged-in administrators.' ),
 		'dnt'                 => $bool( 'Respect the browser Do Not Track signal.' ),
 		'returning'           => $bool( 'Tell new from returning visitors: the page tracker keeps a first-party id on the device. Off = the page tracker stores nothing (the outbound-click detector keeps an anonymous random id of its own either way).' ),
-		'first_party'         => $bool( 'First-Party Delivery: serve the tracker and beacon from this site (needs a connected Pro account; stays off when the account does not include it).' ),
+		'first_party'         => $bool( 'First-Party Delivery: serve the tracker and beacon from this site (needs a connected DevDome account; on by default once connected).' ),
 		'debug'               => $bool( 'Debug mode for the tracker.' ),
 		'delete_on_uninstall' => $bool( 'Delete the plugin settings when the plugin is uninstalled.' ),
 		'excluded_roles'      => array( 'type' => 'array', 'items' => array( 'type' => 'string' ), 'description' => 'Role slugs whose logged-in visits are not tracked (only editable roles of this site are kept).' ),
+		'stats_roles'         => array( 'type' => 'array', 'items' => array( 'type' => 'string' ), 'description' => 'Role slugs that may open the wp-admin Analytics screen and read its numbers (administrators always can; set in Settings).' ),
 	);
 	$settings_out = array( 'type' => 'object', 'properties' => $settings_props );
 
@@ -450,7 +451,7 @@ function devdalyt_register_abilities() {
 		__( 'Change any tracking settings; only the keys you pass change, through the same handler the Settings screen uses. Every value is read back from the database before updated: true is returned; keys that could not be applied are listed in not_applied (first_party stays off unless the connected account includes First-Party Delivery and DevDome answered; excluded_roles keeps only roles that exist on this site). Turning tracking off stops data collection until turned on again. Changes that collect MORE visitor data (turning a tracker on, turning a do-not-track rule off, removing an excluded role) require confirm: true; ask the user first. Same validation as the Settings screen.', 'devdome-analytics' ),
 		array( 'type' => 'object', 'properties' => array_merge( $settings_props, array( 'confirm' => array( 'type' => 'boolean', 'description' => 'Required (true) when delete_on_uninstall is switched on, and when the change collects more visitor data: a tracker switched on, a do-not-track rule switched off, a role removed from the exclusions. Ask the user first.' ) ) ), 'additionalProperties' => false ),
 		array( 'type' => 'object', 'properties' => array( 'updated' => $bool( 'true only when every passed key holds the passed value now' ), 'not_applied' => array( 'type' => 'array', 'items' => array( 'type' => 'string' ) ), 'notes' => array( 'type' => 'array', 'items' => array( 'type' => 'string' ), 'description' => 'Warnings about a partial First-Party Delivery provision.' ), 'note' => array( 'type' => 'string' ), 'settings' => $settings_out ) ),
-		'devdalyt_ability_update_settings', 'modify', true );
+		'devdalyt_ability_update_settings', 'destroy', true ); // 19 Oct: tracking off
 
 	$reg( 'devdome-analytics/start-connect', __( 'Start connecting to a DevDome account', 'devdome-analytics' ),
 		__( 'Start the one-click connect (the Connect button): returns a devdome.com link the site owner opens in a browser where they are signed in to DevDome; approving there sends them back to the plugin screen, which completes the link. The link works once for ten minutes; each call creates a new one. Refused when the site is already connected.', 'devdome-analytics' ),

@@ -41,7 +41,7 @@ class DEVDALYT_Rest {
 		register_rest_route( $ns, '/stats', array(
 			'methods'             => 'GET',
 			'callback'            => devdalyt_rest_guarded( array( $this, 'stats' ) ),
-			'permission_callback' => $auth,
+			'permission_callback' => array( $this, 'can_view_stats' ), // administrators + the "Stats visible to" roles (1.1.8)
 			'args'                => array(
 				// bounded: the screen offers 1 to 365 days, the route must not drive arbitrary lookbacks (review 2026-09-11)
 				'days' => array( 'type' => 'integer', 'minimum' => 1, 'maximum' => 365, 'default' => 7 ),
@@ -57,6 +57,10 @@ class DEVDALYT_Rest {
 
 	public function can_manage() {
 		return current_user_can( 'manage_options' );
+	}
+
+	public function can_view_stats() {
+		return devdalyt_can_view_stats();
 	}
 
 	/** Connect / disconnect / purge: the shared-identity capability (manage_network on a subdirectory multisite). */
@@ -208,10 +212,10 @@ class DEVDALYT_Rest {
 		if ( array_key_exists( 'dnt', $body ) )                 { $v = $bool( 'dnt' ); if ( null === $v ) { $invalid[] = 'dnt'; } else { devdalyt_option_write( 'devdalyt_respect_dnt', $v ); } }
 		if ( array_key_exists( 'returning', $body ) )           { $v = $bool( 'returning' ); if ( null === $v ) { $invalid[] = 'returning'; } else { devdalyt_option_write( 'devdalyt_returning_visitors', $v ); } }
 		if ( array_key_exists( 'first_party', $body ) ) {
-			// First-Party Delivery is included in Pro and up. The entitlement lives on our
-			// service and is asked here, live: a plan that does not include it keeps the
-			// switch off and the settings screen shows the upgrade note. Nothing is blocked
-			// or crippled — tracking continues exactly as before through the normal tag.
+			// First-Party Delivery is included with every connected account (28 Oct 2026; Pro and up before).
+			// The entitlement still lives on our service and is asked here, live: a "no" or no answer keeps
+			// the switch off and the settings screen says so. Nothing is blocked or crippled, tracking
+			// continues exactly as before through the normal tag.
 			$want = $bool( 'first_party' );
 			if ( null === $want ) {
 				// Refused input changes NOTHING (round 3): it used to fall through and switch the feature off.
@@ -242,8 +246,8 @@ class DEVDALYT_Rest {
 				if ( ! DEVDALYT_Tracker::fp_provision() ) {
 					$notes[] = 'first_party: the local script copy or its daily refresh could not be set up on this host; the tracker is served from analytics.devdome.com until the next refresh succeeds.';
 				}
-			} else {
-				DEVDALYT_Tracker::fp_unschedule();
+			} elseif ( ! DEVDALYT_Tracker::fp_unschedule() ) {
+				$notes[] = 'first_party: the daily refresh event could not be removed on this host; it does nothing while the feature is off and is removed again on the next save.';
 			}
 			} // valid first_party value
 		}
@@ -263,6 +267,20 @@ class DEVDALYT_Rest {
 				devdalyt_option_write( 'devdalyt_excluded_roles', array_values( array_intersect( $raw, array_keys( get_editable_roles() ) ) ) );
 			}
 		}
+		// Stats visible to (1.1.8): the roles that may open the screen and read /stats. Same shape and allowlist as the
+		// excluded roles; administrator is never stored (it always can).
+		if ( array_key_exists( 'stats_roles', $body ) ) {
+			if ( ! function_exists( 'get_editable_roles' ) ) {
+				require_once ABSPATH . 'wp-admin/includes/user.php';
+			}
+			$list = $body['stats_roles'];
+			if ( ! is_array( $list ) || count( array_filter( $list, 'is_string' ) ) !== count( $list ) ) {
+				$invalid[] = 'stats_roles';
+			} else {
+				$raw = array_unique( array_map( 'sanitize_key', $list ) );
+				devdalyt_option_write( 'devdalyt_stats_roles', array_values( array_diff( array_intersect( $raw, array_keys( get_editable_roles() ) ), array( 'administrator' ) ) ) );
+			}
+		}
 		// Read back (review 2026-09-11): only what the database holds now counts. A refused first_party,
 		// a role that is not editable here or a lost option write shows up in not_applied, never as ok.
 		$now         = self::settings_snapshot();
@@ -271,10 +289,13 @@ class DEVDALYT_Rest {
 			if ( ! array_key_exists( $k, $now ) || in_array( $k, $invalid, true ) ) {
 				continue;
 			}
-			if ( 'excluded_roles' === $k ) {
+			if ( 'excluded_roles' === $k || 'stats_roles' === $k ) {
 				$w = array_values( array_unique( array_map( 'sanitize_key', (array) $want ) ) ); // stored unique (DeepSeek round 9)
+				if ( 'stats_roles' === $k ) {
+					$w = array_values( array_diff( $w, array( 'administrator' ) ) ); // never stored, so never "not applied"
+				}
 				sort( $w );
-				$n = $now['excluded_roles'];
+				$n = $now[ $k ];
 				sort( $n );
 				if ( $w !== $n ) {
 					$not_applied[] = $k;
@@ -316,6 +337,7 @@ class DEVDALYT_Rest {
 			'debug'               => (bool) get_option( 'devdalyt_debug_mode', false ),
 			'delete_on_uninstall' => (bool) get_option( 'devdalyt_delete_data_on_uninstall', false ),
 			'excluded_roles'      => array_values( array_map( 'strval', (array) get_option( 'devdalyt_excluded_roles', array() ) ) ),
+			'stats_roles'         => array_values( array_map( 'strval', (array) get_option( 'devdalyt_stats_roles', array() ) ) ),
 		);
 	}
 
