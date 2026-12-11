@@ -149,6 +149,7 @@ class DEVDALYT_Admin {
 			.dd-app .bp-conn-solid { width:100%; padding:9px 14px; color:#fff; background:#2563eb; border-color:#2563eb; box-shadow:0 4px 10px -3px rgba(37,99,235,.5); }
 			.dd-app .bp-conn-solid:hover { background:#1d4ed8; border-color:#1d4ed8; }
 			.dd-app .bp-conn-hint { margin:0; font-size:12px; color:#64748b; text-align:center; }
+			.dd-app .dd-cgo-btn:hover { background:#1d4ed8 !important; border-color:#1d4ed8 !important; }
 			.dd-app .dd-tab { display:inline-flex; align-items:center; gap:6px; padding:12px 16px; font-size:14px; font-weight:600; color:#6b7280; text-decoration:none; border-bottom:2px solid transparent; transition:color .15s,border-color .15s; }
 			.dd-app .dd-tab:hover { color:#1f2937; }
 			.dd-app .dd-tab.is-active { color:#4338ca; border-bottom-color:#4f46e5; }
@@ -283,7 +284,7 @@ class DEVDALYT_Admin {
 		}
 		$code = (int) wp_remote_retrieve_response_code( $r );
 		$b    = json_decode( (string) wp_remote_retrieve_body( $r ), true );
-		if ( 200 === $code && is_array( $b ) && true === $b['ok'] ) { // strict: {"ok":"false"} is not ok (DeepSeek round 5)
+		if ( 200 === $code && is_array( $b ) && isset( $b['ok'] ) && true === $b['ok'] ) { // strict: {"ok":"false"} is not ok (DeepSeek round 5)
 			$adopt = ! $connected && ! empty( $b['account_id'] ) && preg_match( '/^DD\d{8}$/', (string) $b['account_id'] );
 			if ( ! $adopt ) {
 				devdalyt_option_delete( 'devdalyt_remote_disconnected' ); // the service says connected and nothing changes locally
@@ -560,7 +561,6 @@ class DEVDALYT_Admin {
 								if ( $frozen && ! $fp_connected ) : ?>
 									<tr>
 										<td colspan="2" style="padding:20px 0 16px;">
-											<style>.dd-cgo-btn:hover{background:#1d4ed8 !important;border-color:#1d4ed8 !important;}</style>
 											<div style="display:flex;flex-wrap:wrap;align-items:center;gap:12px;">
 												<?php if ( current_user_can( devdalyt_connect_cap() ) ) : // the server refuses everyone else (DeepSeek round 9) ?>
 												<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" style="margin:0;">

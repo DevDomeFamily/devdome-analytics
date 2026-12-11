@@ -9,9 +9,16 @@
 
 defined( 'ABSPATH' ) || exit;
 
-/** Connected = a site token exists (the same gate the stats read uses). */
+/**
+ * Connected, by the stored state only (no remote call from a list screen). A site token alone is not enough: it is
+ * created at activation and survives a Disconnect, so the widget, the admin bar and the Posts column used to send it,
+ * with the paths of the listed posts, before Connect and after Disconnect.
+ */
 function devdalyt_wpadmin_ready() {
-	return current_user_can( 'manage_options' ) && '' !== (string) get_option( 'devdcorev1_site_token', '' );
+	if ( ! current_user_can( 'manage_options' ) || '' === (string) get_option( 'devdcorev1_site_token', '' ) ) {
+		return false;
+	}
+	return class_exists( 'DEVDALYT_Analytics' ) ? DEVDALYT_Analytics::is_connected_cached() : false;
 }
 
 /**

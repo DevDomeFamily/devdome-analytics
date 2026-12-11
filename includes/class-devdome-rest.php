@@ -221,6 +221,7 @@ class DEVDALYT_Rest {
 				// Refused input changes NOTHING (round 3): it used to fall through and switch the feature off.
 				$invalid[] = 'first_party';
 			} else {
+			$asked_off = ! $want; // what was ASKED: an "on" this handler turns down below is not an "off" the owner chose
 			// An unconnected site has nothing to relay to — the switch needs a connection first.
 			if ( $want && ! DEVDALYT_Analytics::is_connected( false ) ) {
 				$want = false;
@@ -234,6 +235,9 @@ class DEVDALYT_Rest {
 				$want = $prev; // no answer = no change: a re-save of "on" during an outage must not switch a running feature off (DeepSeek round 4)
 			} else {
 				$want = $want && $ent && ! empty( $ent['ok'] );
+			}
+			if ( $asked_off && ! $want && null === get_option( 'devdalyt_first_party', null ) ) {
+				add_option( 'devdalyt_first_party', false ); // an "off" the owner chose needs a row: without one update_option() writes nothing and the next connect switched it on
 			}
 			if ( ! devdalyt_option_write( 'devdalyt_first_party', $want ) ) {
 				$want = $prev; // the flag did not land (DESIGN.md 24.5): provision nothing the database does not say

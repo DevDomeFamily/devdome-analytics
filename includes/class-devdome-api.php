@@ -153,6 +153,26 @@ class DEVDALYT_API {
 		if ( '' === $site_id ) {
 			return;
 		}
+		// Sender proof (21 Nov 2026): the ingest stores a server-side event only from a sender it can verify. This lane
+		// used to send no credential, so every bot report was answered "unverified-sender" and dropped. It now carries
+		// this site's token, and the fleet relay secret where one is provisioned (the ingest accepts either, so a
+		// stale relay secret no longer sinks a report that the site token would carry). A request header, never the
+		// body or the URL, sent only to an https address and never passed on to a redirect target.
+		if ( 'https' !== strtolower( (string) wp_parse_url( $endpoint, PHP_URL_SCHEME ) ) ) {
+			return;
+		}
+		$headers = array( 'Content-Type' => 'application/json' );
+		$relay   = (string) get_option( 'devdalyt_relay_secret', '' );
+		$token   = (string) get_option( 'devdcorev1_site_token', '' );
+		if ( '' === $relay && '' === $token ) {
+			return; // no credential: the ingest would drop the report, so the request is not spent
+		}
+		if ( '' !== $token ) {
+			$headers['X-DD-Site-Token'] = $token;
+		}
+		if ( '' !== $relay ) {
+			$headers['X-DD-Relay'] = $relay;
+		}
 		// Security review 2026-10-19 (A4): one counter row, at most 60 server-side bot reports a minute per site;
 		// past that the hits are not reported (the Bots figure is a sample, not a flood a scripted client can mint).
 		$minute = (int) floor( time() / 60 );
@@ -166,9 +186,6 @@ class DEVDALYT_API {
 		$b['n'] = (int) $b['n'] + 1;
 		set_transient( 'devdalyt_botrep_budget', $b, 120 );
 
-		// Note: the site_token is intentionally NOT sent here. Bot-visit ingest is identified by
-		// site_id/site_domain like every other tracker event; the token only gates the private
-		// /plugin/* endpoints (status, purge, stats), so it must not ride the public ingest endpoint.
 		// Path only, never the query string (DeepSeek round 1): ?email=... or ?token=... must not travel with a bot hit.
 		$path    = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_parse_url( sanitize_text_field( wp_unslash( $_SERVER['REQUEST_URI'] ) ), PHP_URL_PATH ) : '/';
 		$path    = '' === $path ? '/' : $path;
@@ -187,9 +204,10 @@ class DEVDALYT_API {
 
 		// Fire-and-forget: don't slow the page for a bot.
 		wp_remote_post( $endpoint, array(
-			'timeout'  => 4,
-			'blocking' => false,
-			'headers'  => array( 'Content-Type' => 'application/json' ),
+			'timeout'     => 4,
+			'blocking'    => false,
+			'redirection' => 0,
+			'headers'     => $headers,
 			'body'     => wp_json_encode( $payload ),
 		) );
 	}

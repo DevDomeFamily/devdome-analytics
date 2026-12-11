@@ -51,6 +51,8 @@ function devdalyt_uninstall_site() {
 
 	delete_option( 'devdalyt_tracking_enabled' );
 	delete_option( 'devdalyt_click_path' );
+	delete_option( 'devdalyt_cfg_name' );
+	delete_option( 'devdalyt_fp_defaulted' );
 	delete_option( 'devdalyt_click_tracking_enabled' );
 	delete_option( 'devdalyt_outbound_tracking_enabled' );
 	delete_option( 'devdalyt_ai_tracking_enabled' );

@@ -32,7 +32,16 @@
   // 29 Oct 2026: plugin 1.1.8+ prints the config under a per-site random global named by the tag's data-c
   // attribute (a fixed window.__DDCFG was one block-list text rule away from breaking every site). The
   // async tag has no currentScript, so the tag is found by its data-c; window.__DDCFG stays for older plugins.
-  var CFG = {};
+  // 21 Nov 2026: speed plugins rewrite the page around this tag. Some merge this file into a bundle or rebuild the
+  // tag, so data-c is gone (WP-Optimize, its default minify); some move the settings block below the tag, so the
+  // named global does not exist yet. The tracker then ran on its defaults and posted every page view to
+  // <this site>/api/event, a 404 (live case: 137 clicks and no page view in a week). So: (1) when no tag names the
+  // settings, the settings object is found by its shape; (2) when they are still missing and this tag carries none of
+  // its own, the tracker looks again later (see the wait below) before using defaults.
+  // Codex audit, same day: a hand-pasted tag that carries its settings as attributes (and no data-c) is left out of
+  // both additions. It never takes settings found by shape and never waits, whatever else is on the page.
+  var tagOwn = !!(SCRIPT && !SCRIPT.getAttribute("data-c") && (SCRIPT.getAttribute("data-site") || SCRIPT.getAttribute("data-site-id") || SCRIPT.getAttribute("data-endpoint")));
+  var CFG = {}, cfgFound = false;
   try {
     var cn = SCRIPT && SCRIPT.getAttribute("data-c");
     if (!cn) {
@@ -42,9 +51,38 @@
         if (nm && window[nm] && typeof window[nm] === "object") { cn = nm; if (!SCRIPT) SCRIPT = cs[ci]; break; }
       }
     }
-    if (cn && window[cn] && typeof window[cn] === "object") CFG = window[cn];
-    else if (window.__DDCFG && typeof window.__DDCFG === "object") CFG = window.__DDCFG;
-  } catch (_) { CFG = (window.__DDCFG && typeof window.__DDCFG === "object") ? window.__DDCFG : {}; }
+    if (cn && window[cn] && typeof window[cn] === "object") { CFG = window[cn]; cfgFound = true; }
+    else if (window.__DDCFG && typeof window.__DDCFG === "object") { CFG = window.__DDCFG; cfgFound = true; }
+    else if (!tagOwn) {
+      // By shape. Where this tag names its site or its endpoint, the settings must agree with it. Two different
+      // settings objects = neither is trusted (the same object under two names is one).
+      var want = SCRIPT && (SCRIPT.getAttribute("data-site-id") || SCRIPT.getAttribute("data-site")), wantEp = SCRIPT && SCRIPT.getAttribute("data-endpoint"), hit = null, clash = false;
+      var sameUrl = function (a, b) { try { return new URL(a, location.href).href === new URL(b, location.href).href; } catch (_) { return a === b; } };
+      var wk = Object.keys(window);
+      for (var wi = 0; wi < wk.length; wi++) {
+        try { // a cross-origin parent or frame throws on any property read
+          var wv = window[wk[wi]];
+          if (wv && wv !== hit && typeof wv === "object" && typeof wv.endpoint === "string" && typeof wv.siteId === "string" && "fp" in wv && "cookieless" in wv && (!want || wv.siteId === want) && (!wantEp || sameUrl(wv.endpoint, wantEp))) {
+            if (hit) clash = true;
+            hit = wv;
+          }
+        } catch (_) {}
+      }
+      if (hit && !clash) { CFG = hit; cfgFound = true; }
+    }
+  } catch (_) { if (window.__DDCFG && typeof window.__DDCFG === "object") { CFG = window.__DDCFG; cfgFound = true; } else CFG = {}; }
+  if (!cfgFound && !tagOwn && !run.x && (run.w || 0) < 3) {
+    // Not there yet. Look again when the document is parsed, then at load, then once more after the other load
+    // handlers have run. One limit for the whole wait: 3 seconds after the first miss the tracker starts on what it
+    // has, so a stalled or slow page never holds the page view longer than that.
+    var st = run.w || 0, rs = document.readyState;
+    window.__ddTrackerLoaded = false; // nothing has started: the later attempt, or another copy of the tag, may run
+    if (!st && rs !== "complete") setTimeout(function () { run.x = 1; run(); }, 3000);
+    if (rs === "complete") { run.w = 3; setTimeout(run, 0); }
+    else if (!st && rs === "loading") { run.w = 1; document.addEventListener("DOMContentLoaded", run, { once: true }); }
+    else if (st < 2) { run.w = 2; window.addEventListener("load", run, { once: true }); }
+    return;
+  }
   var SITE   = CFG.site || (SCRIPT && (SCRIPT.getAttribute("data-site") || SCRIPT.getAttribute("data-site-id"))) || location.hostname;
   var API    = CFG.endpoint || (SCRIPT && SCRIPT.getAttribute("data-endpoint")) || resolveDefaultEndpoint();
   var SITE_ID = CFG.siteId || (SCRIPT && SCRIPT.getAttribute("data-site-id")) || SITE;
@@ -170,6 +208,17 @@
   var DEV = detect();
   var VID = getVisitorId();
   var SID = getSessionId();
+  // Build id of THIS file (7 Dec 2026): rides every event as `tb`, so a stale cached or bundled copy can be told
+  // from the current one. Change it with every tracker change; the plugin's assets/track.js is the same bytes.
+  var TB = "20261211a";
+  // Page load id (7 Dec 2026): random, held in memory only (never stored on the device), new for every document
+  // load and every client-side route change. Rides the page view and its dwell pings as `pl`, so the server can
+  // join a ping to its page view even when the cookieless session id changed in between.
+  function newLoadId() {
+    try { var a = new Uint8Array(9); crypto.getRandomValues(a); var s = ""; for (var i = 0; i < a.length; i++) s += (a[i] + 256).toString(16).slice(1); return s; }
+    catch (_) { return (Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2) + "00000000").slice(0, 18); }
+  }
+  var PLID = newLoadId();
 
   // In-app browsers (FB/IG/TikTok/... webviews) usually strip the referrer, but the app itself IS
   // the traffic source — its UA token names it. Sent as in_app ONLY when there is no referrer; the
@@ -192,16 +241,44 @@
   // fragmented one logical page into many Pages rows (/ vs /?srsltid=… vs /?utm_*) and — for _dd — leaked
   // an internal stitch value into a stored path. Content-bearing params (?p=, ?category=…) are kept, so
   // the drill-down still matches. Mirrors the display normalization the dashboard would otherwise need.
-  var DROP_PARAMS = /^(_dd|dd_ref|dd_out|utm_[a-z]+|srsltid|gclid|gclsrc|gbraid|wbraid|dclid|fbclid|msclkid|mc_cid|mc_eid|gad_source|_ga|yclid|igshid|ttclid|twclid)$/i;
-  function cleanPagePath() {
+  // 7 Dec 2026: one-time secrets are dropped too: _wpnonce, reset-token, the _gl / _ga_* linker values, and `key`
+  // where it is a credential (a WooCommerce order key, or beside a password-reset action). The path itself is never
+  // changed. Same rule as scrubStoredUrl in the backend (ingest.ts), which stays the authority.
+  var DROP_PARAMS = /^(_dd|dd_ref|dd_out|utm_[a-z]+|srsltid|gclid|gclsrc|gbraid|wbraid|dclid|fbclid|msclkid|mc_cid|mc_eid|gad_source|_ga|_ga_[a-z0-9]+|_gl|yclid|igshid|ttclid|twclid|_wpnonce|reset-token)$/i;
+  function cleanQuery(search, path) {
+    var qs = new URLSearchParams(search);
+    var reset = qs.getAll("action").some(function (a) { return /^(rp|resetpass|lostpassword)$/i.test(a); }) || /\/(wp-login\.php|lost-password)(\/|$)/i.test(path || "");
+    // Pair by pair, and always written back the same way (as this tracker always did), so one page has one spelling.
+    var keep = new URLSearchParams();
+    qs.forEach(function (v, k) { var kk = k.replace(/^\?+/, ""); if (!(DROP_PARAMS.test(kk) || (/^key$/i.test(kk) && (reset || /^wc_order_/i.test(v))))) keep.append(k, v); });
+    var q = keep.toString();
+    return q ? "?" + q : "";
+  }
+  // The one-time secrets alone, cut from any address an event carries (page address, referrer, click target), so
+  // none of them leaves the browser. Campaign tags stay: the backend reads them from the page address. An address
+  // with nothing to cut is returned as it is, spelling untouched. A #fragment that carries values is cut too.
+  var SECRET_PARAMS = /^(_wpnonce|reset-token|_gl|_ga_[a-z0-9]+)$/i;
+  function stripSecrets(v) {
+    if (!v || typeof v !== "string") return v;
     try {
-      var qs = new URLSearchParams(location.search);
-      var keys = [];
-      qs.forEach(function (_v, k) { if (DROP_PARAMS.test(k.replace(/^\?+/, ""))) keys.push(k); });
-      keys.forEach(function (k) { qs.delete(k); });
-      var q = qs.toString();
-      return location.pathname + (q ? "?" + q : "");
-    } catch (_) { return location.pathname + location.search; }
+      var u = new URL(v, location.href), cut = 0, keep = new URLSearchParams();
+      var reset = u.searchParams.getAll("action").some(function (a) { return /^(rp|resetpass|lostpassword)$/i.test(a); }) || /\/(wp-login\.php|lost-password)(\/|$)/i.test(u.pathname);
+      u.searchParams.forEach(function (val, k) { var kk = k.replace(/^\?+/, ""); if (SECRET_PARAMS.test(kk) || (/^key$/i.test(kk) && (reset || /^wc_order_/i.test(val)))) cut++; else keep.append(k, val); });
+      var fragCut = u.hash.indexOf("=") >= 0;
+      if (!cut && !fragCut) return v;
+      if (cut) u.search = keep.toString();
+      if (fragCut) u.hash = "";
+      return u.href;
+    } catch (_) { return v; }
+  }
+  function cleanPagePath() {
+    try { return location.pathname + cleanQuery(location.search, location.pathname); }
+    catch (_) { return location.pathname + location.search; }
+  }
+  // The full page address as sent: a #fragment that carries values (#access_token=...) never leaves the browser;
+  // a plain anchor (#reviews) stays. The query is sent whole: the backend reads utm_* and dd_ref from it, then scrubs.
+  function pageUrl() {
+    return stripSecrets(location.href);
   }
   // Same scrub for the referrer: a stitch/marketing param in document.referrer (e.g. ?_dd=301:…)
   // must not fragment the referrer list or leak internal markers.
@@ -236,7 +313,7 @@
     var p = {
       site_id: SITE_ID,
       site_domain: SITE,
-      page_url: location.href,
+      page_url: pageUrl(),
       page_path: cleanPagePath(),
       referrer: cleanRef(document.referrer) || null,
       visitor_id: VID,
@@ -250,7 +327,9 @@
       language: DEV.language,
       timezone: DEV.timezone,
       wd: (navigator.webdriver === true),  // automation flag (Selenium/Puppeteer/Playwright/agentic browsers)
-      ai_ref: AI_REF ? 1 : 0
+      ai_ref: AI_REF ? 1 : 0,
+      tb: TB,
+      pl: PLID
     };
     if (ACCOUNT) p.account_id = ACCOUNT;
     if (ADB !== null) p.adb = ADB ? 1 : 0;
@@ -284,6 +363,8 @@
   // blip stays lost instead of being retried.
   function queue(body) {
     if (COOKIELESS) return;
+    // the page load id is memory-only: the stored copy goes without it
+    try { var o = JSON.parse(body); if (o && o.pl) { delete o.pl; body = JSON.stringify(o); } } catch (_) {}
     try { var a = JSON.parse(localStorage.getItem("td_outbox") || "[]"); a.push(body);
       if (a.length > 50) a = a.slice(-50); localStorage.setItem("td_outbox", JSON.stringify(a)); } catch (_) {}
   }
@@ -297,11 +378,21 @@
     } catch (_) {}
   }
 
-  function send(event_type, extra, useBeacon) {
+  function namesMessaging(v) {
+    var forms = [String(v)];
+    for (var i = 0; i < 2; i++) { try { forms.push(decodeURIComponent(forms[forms.length - 1])); } catch (_) { break; } }
+    return forms.some(function (x) { return /whatsapp|telegram|(^|[^a-z0-9-])(wa|t)\.me(?![a-z0-9-])|(^|[^a-z])tg:/i.test(x); });
+  }
+  function send(event_type, extra, useBeacon, onAnswer) {
     var p = basePayload();
     if (CFG.debug && window.console) { try { console.log("DevDome Analytics:", event_type, extra || {}); } catch (_) {} } // Debug mode (Codex round 8: the switch had no effect)
     p.event_type = event_type;
     if (extra) { for (var k in extra) p[k] = extra[k]; }
+    p.referrer = stripSecrets(p.referrer);
+    if (p.target_url) p.target_url = stripSecrets(p.target_url);
+    // A destination that names a messaging service anywhere in it (a Telegram or WhatsApp invitation, a group link, a
+    // prefilled message; also once- or twice-encoded) is never reported: its path or its text can be private.
+    if (p.target_url && namesMessaging(p.target_url)) return;
     var body = JSON.stringify(p);
     // Use text/plain so the request is CORS-"simple" (no preflight). A preflighted beacon fired on
     // page-unload (the dwell/engagement ping) gets dropped by browsers; text/plain delivers reliably.
@@ -315,7 +406,12 @@
       // sendBeacon returns false when the UA queue is full / payload too large — fall through to fetch.
       try { if (navigator.sendBeacon(API, new Blob([body], { type: "text/plain;charset=UTF-8" }))) return; } catch (_) {}
     }
-    try { post(body).catch(function () { queue(body); }); } catch (_) { queue(body); }
+    try {
+      var sent = post(body);
+      sent.catch(function () { queue(body); });
+      // (its own chain: an answer that cannot be read must never put a delivered event in the outbox)
+      if (onAnswer) sent.then(function (r) { return r.json(); }).then(onAnswer).catch(function () {});
+    } catch (_) { queue(body); }
   }
 
   // --- events -----------------------------------------------------------
@@ -342,6 +438,8 @@
   // mechanism, with NO server cooperation. (Cross-origin redirects before arrival are hidden by the
   // browser for privacy and the intermediate URL is never exposed to JS; the ?_dd stitch supplies the
   // exact hop where the server cooperates.) rc>0 → this landing was reached through a redirect chain.
+  var _bdDone = "off"; // BotD state of this document's first page view, reused by route views
+  var _pvFlush = null; // sends the first page view at once if it is still waiting for BotD
   var pvExtra = STITCH ? { transit_from: STITCH.transit_from, transit_via: STITCH.transit_via } : {};
   try {
     var navEntry = performance.getEntriesByType && performance.getEntriesByType("navigation")[0];
@@ -378,16 +476,34 @@
   }
   (function () {
     var sent = false, _bd = "off";
+    // The landing page as it is NOW: a Back press changes the address before any handler runs, so the first view
+    // is sent with this snapshot, never with whatever the address has become (Codex round 2).
+    var land = basePayload(); // address, path, load id, referrer and source marker of the landing page
+    if (!("source_marker" in land)) land.source_marker = null; // so a later address cannot lend the landing its source
     function firePv(verdict) {
-      if (sent) return; sent = true;
+      if (sent) {
+        // the first view already left (timer, route change, hide): keep a late answer for the route views that follow
+        if (verdict && typeof verdict.bot !== "undefined") { pvExtra.botd = verdict.bot; if (verdict.kind) pvExtra.botd_kind = verdict.kind; if (verdict.dets) pvExtra.botd_dets = verdict.dets; _bdDone = "ok"; }
+        return;
+      }
+      sent = true;
       if (verdict && typeof verdict.bot !== "undefined") {
         pvExtra.botd = verdict.bot;
         if (verdict.kind) pvExtra.botd_kind = verdict.kind;
+        if (verdict.dets) pvExtra.botd_dets = verdict.dets;
       }
       try { pvExtra.sig = sigFields(_bd); } catch (_) {}
-      send("pageview", pvExtra);
+      _bdDone = _bd;
+      var first = {}, k;
+      for (k in land) first[k] = land[k];
+      for (k in pvExtra) first[k] = pvExtra[k];
+      send("pageview", first);
     }
     setTimeout(function () { if (!sent) { _bd = "timeout"; } firePv(null); }, 700);
+    // 7 Dec 2026 (Codex review): a route change or a closing page inside those 700 ms sends the pending first view
+    // NOW, while the address and the load id are still the landing page's.
+    _pvFlush = function () { if (!sent) { _bd = "timeout"; firePv(null); } };
+    window.addEventListener("pagehide", _pvFlush);
     var url = null, dynImport = null;
     // Local copy first; else the file next to the DevDome endpoint; on a first-party endpoint (same origin as the page)
     // the DevDome CDN, never the site root (Codex round 7).
@@ -404,13 +520,16 @@
       try {
         dynImport(url)
           .then(function (B) { return B.load(); })
-          .then(function (a) { return a.detect(); })
-          .then(function (r) {
-            var bv = r && r.bot;
+          .then(function (a) { var r = a.detect(); try { r = { r: r, d: a.getDetections && a.getDetections() }; } catch (_) { r = { r: r }; } return r; })
+          .then(function (x) {
+            var r = x && x.r, bv = r && r.bot;
             var isBot = (bv === true) || (bv && bv.result === "bad");
             var kind = (r && r.botKind) || (bv && bv.type) || "";
+            // 6 Dec 2026: BotD keeps only its LAST positive check; the server needs all of them (ingest.ts BOTD_TV_DETS)
+            var dets = [];
+            try { var d = x.d || {}; for (var k in d) if (d[k] && d[k].bot) dets.push(String(k).replace(/^detect/, "")); } catch (_) {}
             _bd = "ok";
-            firePv({ bot: !!isBot, kind: String(kind || "") });
+            firePv({ bot: !!isBot, kind: String(kind || ""), dets: dets.join(",") });
           })
           .catch(function () { _bd = "blocked"; firePv(null); });
       } catch (_) { _bd = "blocked"; firePv(null); }
@@ -474,6 +593,40 @@
     var cv = mean > 0 ? Math.round(100 * Math.sqrt(v / gaps.length) / mean) : 0;
     return [n, Math.min(100, straight), Math.min(255, cv)];
   }
+  // Scroll step shape (2026-11-30, measurement only): a scripted scroll (scrollBy in a loop, a CDP wheel with
+  // a fixed delta) moves in identical steps at a regular rhythm; a person does not. It also covers visits
+  // where the mouse never moves (touch, keyboard), which the mouse shape cannot judge. Two sources, each
+  // kept as running statistics (no list): trusted vertical wheel events (size = |deltaY|; Ctrl + wheel is
+  // zoom, skipped) and changes of the page's scroll position between scroll events (size = pixels moved;
+  // the first event only sets the start point, so a restored or anchored position is not a step). Rides the
+  // engagement ping as `sk`: [wheel events, wheel size CV, wheel gap CV, scroll steps, step size CV, step
+  // gap CV], every CV 0-255 as in `mk` (a metronome is ~0). A notched mouse wheel repeats one size, so the
+  // size alone says nothing: the server reads size and gap together.
+  // A shape = [events, size mean, size M2, gaps, gap mean, gap M2, last time] (Welford's running variance).
+  var _wh = [0, 0, 0, 0, 0, 0, 0], _sc = [0, 0, 0, 0, 0, 0, 0], _scY = -1;
+  function shapeAdd(s, size, t) {
+    var d, g;
+    s[0]++; d = size - s[1]; s[1] += d / s[0]; s[2] += d * (size - s[1]);
+    if (s[0] > 1) { g = t - s[6]; s[3]++; d = g - s[4]; s[4] += d / s[3]; s[5] += d * (g - s[4]); }
+    s[6] = t;
+  }
+  function shapeCv(n, mean, m2) {
+    return n > 1 && mean > 0 ? Math.min(255, Math.round(100 * Math.sqrt(m2 / n) / mean)) : 0;
+  }
+  function scrollShape() {
+    if (!_wh[0] && !_sc[0]) return null;
+    return [Math.min(65535, _wh[0]), shapeCv(_wh[0], _wh[1], _wh[2]), shapeCv(_wh[3], _wh[4], _wh[5]),
+      Math.min(65535, _sc[0]), shapeCv(_sc[0], _sc[1], _sc[2]), shapeCv(_sc[3], _sc[4], _sc[5])];
+  }
+  window.addEventListener("wheel", function (e) {
+    if (!e || !e.isTrusted || e.ctrlKey || !e.deltaY) return;
+    shapeAdd(_wh, Math.abs(e.deltaY), Date.now());
+  }, { passive: true, capture: true });
+  window.addEventListener("scroll", function () {
+    var y = window.pageYOffset || document.documentElement.scrollTop || 0;
+    if (_scY >= 0 && y !== _scY) shapeAdd(_sc, Math.abs(y - _scY), Date.now());
+    _scY = y;
+  }, { passive: true });
 
   // engaged time (dwell): accumulate visible time on this page, report cumulative seconds on
   // hide/unload via beacon. Multiple sends per page are fine — the backend takes the max per
@@ -490,7 +643,7 @@
     // `interacted:true` (first input after the last heartbeat), and dropping it on a same-second
     // rounding tie would let the idle-proxy sweep bot a real visitor.
     // `interacted` rides the ping so the backend can tell a real visit (input happened) from an idle bot.
-    if (secs >= 1 && (secs !== _lastEng || _interacted !== _lastInt || _scrollPct !== _lastSd)) { _lastEng = secs; _lastInt = _interacted; measureScroll(); _lastSd = _scrollPct; var mk = mouseShape(); var eng = { engaged_seconds: secs, interacted: _interacted, sd: _scrollPct }; if (mk) eng.mk = mk; send("engagement", eng, true); }
+    if (secs >= 1 && (secs !== _lastEng || _interacted !== _lastInt || _scrollPct !== _lastSd)) { _lastEng = secs; _lastInt = _interacted; measureScroll(); _lastSd = _scrollPct; var mk = mouseShape(); var eng = { engaged_seconds: secs, interacted: _interacted, sd: _scrollPct }; if (mk) eng.mk = mk; var sk = scrollShape(); if (sk) eng.sk = sk; send("engagement", eng, true, hbAnswer(_hbPage)); }
     if (secs >= _ENG_CAP) { clearInterval(_hb); }
   }
   document.addEventListener("visibilitychange", function () {
@@ -498,11 +651,32 @@
     else { _t0 = Date.now(); }
   });
   window.addEventListener("pagehide", flushEngaged);
-  // Backup heartbeat: report dwell at 5s, then every 20s of visible time, so a real reader is still
-  // counted if their final leave-beacon is lost (crash / mobile kill / blocked beacon). The backend
-  // keeps the MAX engaged_seconds per (session, page), so repeated reports never double-count.
-  setTimeout(function () { if (document.visibilityState === "visible") flushEngaged(); }, 5000);
-  var _hb = setInterval(function () { if (document.visibilityState === "visible") flushEngaged(); }, 20000);
+  // Heartbeat. 4 Dec 2026 (owner: usage must go down): the tick stays (5 s, then every 20 s), but it sends
+  // only what the backend will keep. The backend (ingest.ts) keeps a ping when it is the first of its page,
+  // adds 60 s of dwell to the last kept one, or is the first to carry an interaction; every other ping was
+  // received, billed and thrown away (measured 3 Dec 2026: 186,514 of 641,240 requests). The browser does
+  // not guess what the backend holds: the ANSWER to each dwell ping says it (`eng`: the dwell second from
+  // which the next ping is kept, and whether an interaction is held), and hbAnswer stores that. A tick below
+  // that second, with no new interaction, is skipped. No answer (the ping was lost, blocked, sent by
+  // sendBeacon, or the backend held nothing) = nothing is known = the tick sends, exactly as before.
+  // An answer speaks for 60 s only, counted from the moment its ping was SENT (_hbAt), on the device clock
+  // AND on the page's own running clock (_hbRun: the device clock can be set back, the running clock can
+  // stand still while the device sleeps; both must agree). After a long hidden spell, or once the backend's
+  // memory or the visitor's cookieless identity may have changed, the tick sends again (the backend gives no
+  // answer when either could happen inside those 60 s: ingest.ts engHeld, public.ts engAnswerOk). A skipped
+  // tick still measures scroll depth, as the ping it replaces did.
+  var _hbNext = 0, _hbInt = false, _hbPage = 0, _hbAt = -1e12, _hbRun = -1e12;
+  function hbRun() { try { return performance.now(); } catch (_) { return Date.now(); } }
+  function hbAnswer(page) { var at = Date.now(), run = hbRun(); return function (a) { if (page === _hbPage && a && a.eng) { _hbNext = +a.eng[0] || 0; _hbInt = !!a.eng[1]; _hbAt = at; _hbRun = run; } }; }
+  function hbFresh() { var a = Date.now() - _hbAt, r = hbRun() - _hbRun; return a >= 0 && a < 60000 && r >= 0 && r < 60000; }
+  function hbBeat() {
+    if (document.visibilityState !== "visible") return;
+    var s = Math.min(Math.round((_eng + (Date.now() - _t0)) / 1000), _ENG_CAP);
+    if (hbFresh() && s < _hbNext && s < _ENG_CAP && !(_interacted && !_hbInt)) { measureScroll(); return; }
+    flushEngaged();
+  }
+  setTimeout(hbBeat, 5000);
+  var _hb = setInterval(hbBeat, 20000);
   window.addEventListener("pagehide", function () { clearInterval(_hb); });
 
   // --- SPA route tracking -----------------------------------------------
@@ -517,8 +691,16 @@
       var p = location.pathname + location.search;
       if (p === lastPath) return;
       lastPath = p;
-      _eng = 0; _t0 = Date.now(); _lastEng = 0;
-      send("pageview");
+      _eng = 0; _t0 = Date.now(); _lastEng = 0; _hbNext = 0; _hbInt = false; _hbPage++;
+      PLID = newLoadId();
+      // 7 Dec 2026: a route view carries the same measurements as the first view (it used to go out bare):
+      // the viewport as it is now, and the BotD answer this document already has.
+      var rx = {};
+      try {
+        if (typeof pvExtra.botd !== "undefined") { rx.botd = pvExtra.botd; if (pvExtra.botd_kind) rx.botd_kind = pvExtra.botd_kind; if (pvExtra.botd_dets) rx.botd_dets = pvExtra.botd_dets; }
+        rx.sig = sigFields(_bdDone);
+      } catch (_) {}
+      send("pageview", rx);
     }
     function wrap(fn) {
       var orig = history[fn];
@@ -527,7 +709,7 @@
         // Only a PATH/QUERY change is a navigation — hash scrolls and our own ?_dd cleanup are not.
         var willChange = false;
         try { if (u != null) { var nu = new URL(u, location.href); willChange = (nu.pathname + nu.search) !== (location.pathname + location.search); } } catch (_) {}
-        if (willChange) { try { flushEngaged(); } catch (_) {} }
+        if (willChange) { try { if (_pvFlush) _pvFlush(); } catch (_) {} try { flushEngaged(); } catch (_) {} }
         var r = orig.apply(this, arguments);
         if (willChange) routed();
         return r;
@@ -535,7 +717,7 @@
     }
     wrap("pushState");
     wrap("replaceState");
-    window.addEventListener("popstate", function () { setTimeout(routed, 0); });
+    window.addEventListener("popstate", function () { try { if (_pvFlush && (location.pathname + location.search) !== lastPath) _pvFlush(); } catch (_) {} setTimeout(routed, 0); });
   })();
 
   // 404 detection (Astro/React apps that render not-found pages should set <meta name="page-status" content="404">)

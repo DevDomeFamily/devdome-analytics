@@ -3,7 +3,7 @@
  * Plugin Name: DevDome Analytics
  * Plugin URI: https://devdome.com/wp-plugins/analytics/
  * Description: Traffic analytics, visitor statistics and click tracking for WordPress, with AI referral detection and bot-filtered numbers.
- * Version: 1.1.8
+ * Version: 1.2.1
  * Author: DevDome
  * Author URI: https://devdome.com
  * License: GPLv2 or later
@@ -30,7 +30,7 @@ if ( file_exists( __DIR__ . '/wporg-build.php' ) ) {
 	require __DIR__ . '/wporg-build.php';
 }
 
-define( 'DEVDALYT_VERSION', '1.1.8' );
+define( 'DEVDALYT_VERSION', '1.2.1' );
 define( 'DEVDALYT_FILE', __FILE__ );
 define( 'DEVDALYT_DIR', plugin_dir_path( __FILE__ ) );
 define( 'DEVDALYT_URL', plugin_dir_url( __FILE__ ) );
@@ -224,6 +224,7 @@ function devdalyt_seed_options() {
 	if ( null === get_option( 'devdalyt_last_event_sent_at', null ) )        { add_option( 'devdalyt_last_event_sent_at', '' ); }
 	if ( null === get_option( 'devdalyt_delete_data_on_uninstall', null ) )  { add_option( 'devdalyt_delete_data_on_uninstall', false ); }
 	if ( null === get_option( 'devdalyt_first_party', null ) )               { add_option( 'devdalyt_first_party', false ); }
+	// (11 Dec 2026, owner: keep it off) seeded off: First-Party Delivery never switches on by itself on a new site.
 }
 
 // Upgrade path: when the stored version lags, seed any options added in newer versions (activation
@@ -354,11 +355,34 @@ function devdalyt_fp_default_on() {
 	if ( ! class_exists( 'DEVDALYT_Analytics' ) || ! class_exists( 'DEVDALYT_Rest' ) || ! DEVDALYT_Analytics::is_connected( false ) ) {
 		return;
 	}
+	// The relay address needs rewrites. With plain or index.php permalinks it answers 404 before WordPress loads, so
+	// the switch is not turned on by itself there (the owner still can); asked again once the permalinks change.
+	if ( '' === (string) get_option( 'permalink_structure', '' ) || 0 === strpos( ltrim( (string) get_option( 'permalink_structure', '' ), '/' ), 'index.php' ) ) {
+		return;
+	}
 	devdalyt_option_write( 'devdalyt_fp_defaulted', 1 ); // once, whatever the answer below: no retry loop on a host that refuses
 	DEVDALYT_Rest::apply_settings( array( 'first_party' => true ) );
 }
 add_action( 'devdcorev1_connected', 'devdalyt_fp_default_on', 20 );
 add_action( 'admin_init', 'devdalyt_fp_default_on', 20 );
+/**
+ * A Connect finished on the shared DevDome screen is an explicit connect: this plugin's own stop markers (set by
+ * its Disconnect, or by a refused status call) are lifted in that same request. They used to be lifted only when
+ * the Analytics screen was opened next, and until then no visit was recorded on a site every screen called connected.
+ */
+function devdalyt_hub_connected() {
+	if ( ! current_user_can( devdalyt_connect_cap() ) ) {
+		return;
+	}
+	if ( ! get_option( 'devdalyt_user_disconnected', false ) && ! get_option( 'devdalyt_remote_disconnected', false ) ) {
+		return;
+	}
+	// Each delete proved, in order; one that did not land leaves the lift to the Analytics screen, as before.
+	if ( devdalyt_option_delete( 'devdalyt_user_disconnected' ) && devdalyt_option_delete( 'devdalyt_remote_disconnected' ) && class_exists( 'DEVDALYT_Rest' ) ) {
+		DEVDALYT_Rest::purge_page_caches(); // cached pages were stored without the tracker
+	}
+}
+add_action( 'devdcorev1_connected', 'devdalyt_hub_connected', 10 );
 
 register_activation_hook( __FILE__, function ( $network_wide = false ) {
 	// First activation only: the next admin page load opens this plugin's screen (never network-wide, never WP-CLI).
