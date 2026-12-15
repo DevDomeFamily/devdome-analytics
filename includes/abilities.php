@@ -295,15 +295,15 @@ function devdalyt_ability_start_connect( $input = array() ) {
 	if ( empty( $start['ok'] ) ) {
 		return new WP_Error( 'devdalyt_connect_failed', isset( $start['message'] ) ? (string) $start['message'] : __( 'Could not start the connect flow.', 'devdome-analytics' ) );
 	}
-	if ( ! set_transient( 'devdalyt_conn_' . $start['request_token'], $start['nonce'], 20 * MINUTE_IN_SECONDS ) || get_transient( 'devdalyt_conn_' . $start['request_token'] ) !== $start['nonce'] ) {
+	if ( ! set_transient( 'devdalyt_conn_' . $start['request_token'], $start['nonce'], DEVDALYT_API::CONNECT_WAIT ) || get_transient( 'devdalyt_conn_' . $start['request_token'] ) !== $start['nonce'] ) {
 		// The approve link only works when its return can be matched to this start (review 2026-09-11).
 		return new WP_Error( 'devdalyt_connect_failed', __( 'The connect request could not be stored on this site (object cache or database problem), so its approve link would never complete. Try again.', 'devdome-analytics' ) );
 	}
 	$account_url = defined( 'DEVDALYT_DEFAULT_ACCOUNT_URL' ) ? DEVDALYT_DEFAULT_ACCOUNT_URL : 'https://devdome.com';
 	return array(
 		'url'          => $account_url . '/connect/?' . http_build_query( array( 'rt' => $start['request_token'] ) ),
-		'expires_in'   => 600,
-		'instructions' => __( 'Open this link in the browser where the site owner is signed in to DevDome, approve the site, and you are sent back to the plugin screen. The link works once, for ten minutes.', 'devdome-analytics' ),
+		'expires_in'   => 3600,
+		'instructions' => __( 'Open this link in the browser where the site owner is signed in to DevDome, approve the site, and you are sent back to the plugin screen. The link works once, for one hour.', 'devdome-analytics' ),
 	);
 }
 
@@ -454,7 +454,7 @@ function devdalyt_register_abilities() {
 		'devdalyt_ability_update_settings', 'destroy', true ); // 19 Oct: tracking off
 
 	$reg( 'devdome-analytics/start-connect', __( 'Start connecting to a DevDome account', 'devdome-analytics' ),
-		__( 'Start the one-click connect (the Connect button): returns a devdome.com link the site owner opens in a browser where they are signed in to DevDome; approving there sends them back to the plugin screen, which completes the link. The link works once for ten minutes; each call creates a new one. Refused when the site is already connected.', 'devdome-analytics' ),
+		__( 'Start the one-click connect (the Connect button): returns a devdome.com link the site owner opens in a browser where they are signed in to DevDome; approving there sends them back to the plugin screen, which completes the link. The link works once for one hour; each call creates a new one. Refused when the site is already connected.', 'devdome-analytics' ),
 		array( 'type' => 'object', 'properties' => array( 'confirm' => array( 'type' => 'boolean', 'description' => 'Must be true: starting the connect sends this site\'s identity to DevDome. Ask the user first.' ) ), 'required' => array( 'confirm' ), 'additionalProperties' => false ), array( 'type' => 'object', 'properties' => array( 'url' => array( 'type' => 'string' ), 'expires_in' => array( 'type' => 'integer' ), 'instructions' => array( 'type' => 'string' ) ) ),
 		'devdalyt_ability_start_connect', 'modify', false );
 

@@ -76,15 +76,15 @@ class DEVDALYT_Admin {
 			// cause was the host answering every server request with a JavaScript cookie wall, so the connect proof
 			// was never readable. One GET of our own proof address tells the two apart; 'host-wall' renders its own line.
 			$why = isset( $start['message'] ) ? (string) $start['message'] : '';
-			if ( self::connect_proof_walled() ) {
-				$why = 'host-wall';
+			if ( 401 === ( isset( $start['code'] ) ? (int) $start['code'] : 0 ) && self::connect_proof_walled() ) { // only for "not proved": a busy server or a network error keeps its own words
+				$why = 'host-wall ' . $why; // the server's own reason stays on the screen
 			}
 			wp_safe_redirect( add_query_arg( array( 'dd_error' => 'start', 'dd_why' => rawurlencode( substr( sanitize_text_field( $why ), 0, 160 ) ) ), $clean ) );
 			exit;
 		}
-		if ( ! set_transient( 'devdalyt_conn_' . $start['request_token'], $start['nonce'], 20 * MINUTE_IN_SECONDS ) || get_transient( 'devdalyt_conn_' . $start['request_token'] ) !== $start['nonce'] ) {
+		if ( ! set_transient( 'devdalyt_conn_' . $start['request_token'], $start['nonce'], DEVDALYT_API::CONNECT_WAIT ) || get_transient( 'devdalyt_conn_' . $start['request_token'] ) !== $start['nonce'] ) {
 			// The return leg cannot be matched without it (review 2026-09-11): say so instead of sending the admin away.
-			wp_safe_redirect( add_query_arg( 'dd_error', 'start', $clean ) );
+			wp_safe_redirect( add_query_arg( array( 'dd_error' => 'start', 'dd_why' => rawurlencode( 'this site could not store the connect request (database or object cache)' ) ), $clean ) );
 			exit;
 		}
 		$account_url = defined( 'DEVDALYT_DEFAULT_ACCOUNT_URL' ) ? DEVDALYT_DEFAULT_ACCOUNT_URL : 'https://devdome.com';
@@ -439,11 +439,11 @@ class DEVDALYT_Admin {
 								echo esc_html(
 									'verify' === $oauth_error ? 'We could not verify this site with DevDome. Please try again.'
 									: ( 'badid' === $oauth_error ? 'That account did not look right. Please try again.'
-									: ( 'start' === $oauth_error ? ( 'host-wall' === $oauth_why ? 'Your hosting answers server requests with a browser-only page (a JavaScript cookie wall), so DevDome cannot verify this site. This is a setting of the host, common on free hosting: ask the host to allow server-to-server requests to your site, or run the site on a host without that wall.' : 'We could not reach DevDome to start the connection. Please try again shortly.' )
+									: ( 'start' === $oauth_error ? ( 0 === strpos( $oauth_why, 'host-wall' ) ? 'Your hosting answers server requests with a browser-only page (a JavaScript cookie wall), so DevDome cannot verify this site. This is a setting of the host, common on free hosting: ask the host to allow server-to-server requests to your site, or run the site on a host without that wall.' : 'The connection could not be started. Please try again.' )
 									: 'That connect link expired. Please try again.' ) )
 								);
 								?>
-								<?php if ( '' !== $oauth_why && 'host-wall' !== $oauth_why ) : ?><br><span style="font-family:ui-monospace,Menlo,monospace;font-size:12px;">Detail: <?php echo esc_html( $oauth_why ); ?></span><?php endif; ?>
+								<?php $oauth_detail = trim( (string) preg_replace( '/^host-wall/', '', $oauth_why ) ); ?><?php if ( '' !== $oauth_detail ) : ?><br><span style="font-family:ui-monospace,Menlo,monospace;font-size:12px;">Detail: <?php echo esc_html( $oauth_detail ); ?></span><?php endif; ?>
 								<?php if ( '' !== $oauth_retry_url ) : ?><br><a href="<?php echo esc_url( $oauth_retry_url ); ?>" style="font-weight:600;">Try again</a><?php endif; ?>
 								<?php if ( function_exists( 'devdcorev1_error_report_button' ) ) : ?><br><?php echo devdcorev1_error_report_button( 'devdome-analytics', DEVDALYT_VERSION, 'Connect failed (' . $oauth_error . ')' . ( '' !== $oauth_why ? ': ' . $oauth_why : '' ), 'Analytics connect' ); // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped by the core helper ?><?php endif; ?>
 							</p>
@@ -669,7 +669,7 @@ class DEVDALYT_Admin {
 		return self::proof_answer_is_wall( (int) wp_remote_retrieve_response_code( $r ), (string) wp_remote_retrieve_body( $r ) );
 	}
 
-	/** Pure classifier for the check above: a 200 whose body is a script page instead of the 64-hex proof. */
+	/** Pure classifier for the check above: a 200 whose body is a known browser check (same list as the worker) instead of the 64-hex proof. */
 	public static function proof_answer_is_wall( $code, $body ) {
 		if ( 200 !== (int) $code ) {
 			return false;
@@ -678,6 +678,6 @@ class DEVDALYT_Admin {
 		if ( preg_match( '/^[0-9a-f]{64}$/', $body ) ) {
 			return false; // the proof is readable: the failure is something else
 		}
-		return false !== stripos( $body, '<script' );
+		return 1 === preg_match( '~slowAES|/aes\.js|_cf_chl_opt|cf-chl-|<title>Just a moment|sgcaptcha|_Incapsula_Resource|ddos-guard|checking your browser~i', $body );
 	}
 }

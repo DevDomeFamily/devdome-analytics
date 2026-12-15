@@ -3,7 +3,7 @@
  * Plugin Name: DevDome Analytics
  * Plugin URI: https://devdome.com/wp-plugins/analytics/
  * Description: Traffic analytics, visitor statistics and click tracking for WordPress, with AI referral detection and bot-filtered numbers.
- * Version: 1.2.1
+ * Version: 1.2.2
  * Author: DevDome
  * Author URI: https://devdome.com
  * License: GPLv2 or later
@@ -30,7 +30,7 @@ if ( file_exists( __DIR__ . '/wporg-build.php' ) ) {
 	require __DIR__ . '/wporg-build.php';
 }
 
-define( 'DEVDALYT_VERSION', '1.2.1' );
+define( 'DEVDALYT_VERSION', '1.2.2' );
 define( 'DEVDALYT_FILE', __FILE__ );
 define( 'DEVDALYT_DIR', plugin_dir_path( __FILE__ ) );
 define( 'DEVDALYT_URL', plugin_dir_url( __FILE__ ) );
@@ -121,7 +121,7 @@ function devdalyt_stitch_redirect( $location, $status ) {
 	// logged-in administrator under "Do not track admins" and a user in an excluded role never get a tagged URL
 	// (the tracker would not run on the landing page, so the tag would sit in the address bar for nothing).
 	if ( get_option( 'devdalyt_respect_dnt', true )
-		&& ( ( isset( $_SERVER['HTTP_DNT'] ) && '1' === (string) $_SERVER['HTTP_DNT'] ) || ( isset( $_SERVER['HTTP_SEC_GPC'] ) && '1' === (string) $_SERVER['HTTP_SEC_GPC'] ) ) ) { // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- compared to a literal
+		&& ( ( isset( $_SERVER['HTTP_DNT'] ) && '1' === sanitize_text_field( wp_unslash( $_SERVER['HTTP_DNT'] ) ) ) || ( isset( $_SERVER['HTTP_SEC_GPC'] ) && '1' === sanitize_text_field( wp_unslash( $_SERVER['HTTP_SEC_GPC'] ) ) ) ) ) {
 		return $location;
 	}
 	if ( is_user_logged_in() ) {
@@ -433,6 +433,16 @@ register_activation_hook( __FILE__, function ( $network_wide = false ) {
 register_deactivation_hook( __FILE__, function () {
 	wp_clear_scheduled_hook( 'devdalyt_fp_refresh' );
 } );
+
+// The connect proof is read once, by DevDome, right after Connect. A cache that keeps it would show the proof of an
+// earlier install later. Both spellings, before the handlers below and in the shared library answer.
+add_action( 'init', function () {
+	$path = isset( $_SERVER['REQUEST_URI'] ) ? (string) wp_parse_url( esc_url_raw( wp_unslash( $_SERVER['REQUEST_URI'] ) ), PHP_URL_PATH ) : '';
+	if ( '/.well-known/devdome-connect-proof.txt' === $path || isset( $_GET['devdome-connect-proof'] ) ) { // phpcs:ignore WordPress.Security.NonceVerification.Recommended -- presence only: sets caching headers
+		nocache_headers();
+		header( 'Cache-Control: no-store, no-cache, must-revalidate, max-age=0, private' );
+	}
+}, 1 );
 
 // Serve the domain-verification file so DevDome can confirm site ownership — the plugin
 // being installed is itself the proof. Matches the dashboard's /.well-known check, so a

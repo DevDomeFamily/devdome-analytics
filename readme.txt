@@ -4,7 +4,7 @@ Tags: statistics, stats, analytics, site stats, visitor tracking
 Requires at least: 6.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 1.2.1
+Stable tag: 1.2.2
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -338,6 +338,12 @@ Those two build inputs are not included in the distributed package. Ask for them
 7. Devices report: desktop, mobile and tablet with pageviews, visitors, clicks, countries, browsers, OS, top pages and referrers.
 
 == Changelog ==
+
+= 1.2.2 =
+* Connecting no longer fails with "That connect link expired" when signing up for a DevDome account takes longer than 20 minutes.
+* A failed connection shows the reason DevDome gave.
+* The connect proof is never kept by a page cache.
+* Shared DevDome library 1.7.19: a connection started on the DevDome Tools screen can be finished within two hours.
 
 = 1.2.1 =
 * Shared DevDome library 1.7.18.

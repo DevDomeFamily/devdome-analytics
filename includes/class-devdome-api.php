@@ -40,13 +40,16 @@ class DEVDALYT_API {
 		return $code >= 200 && $code < 300 && is_array( $data ) && isset( $data['ok'] ) && true === $data['ok'];
 	}
 
+	/** How long a started connect can be finished: DevDome waits 60 minutes for the owner's yes, then 60 for the claim. */
+	const CONNECT_WAIT = 7200;
+
 	/**
 	 * Two-sided connect — step 1. Register a short-lived connect request with DevDome
 	 * (site-authenticated) and return the opaque handle the browser will carry. The single-use
 	 * nonce is returned to us here and is NEVER placed in a browser URL.
 	 *
 	 * @param string $return_url Admin URL DevDome redirects the browser back to after authorize.
-	 * @return array{ok:bool,request_token?:string,nonce?:string,message?:string}
+	 * @return array{ok:bool,request_token?:string,nonce?:string,code?:int,message?:string}
 	 */
 	public function connect_start( $return_url ) {
 		$status   = (string) get_option( 'devdalyt_status_endpoint', DEVDALYT_DEFAULT_STATUS_ENDPOINT );
@@ -65,10 +68,12 @@ class DEVDALYT_API {
 			return array( 'ok' => false, 'message' => $resp->get_error_message() );
 		}
 		$data = json_decode( wp_remote_retrieve_body( $resp ), true );
-		if ( 200 === (int) wp_remote_retrieve_response_code( $resp ) && is_array( $data ) && isset( $data['ok'] ) && true === $data['ok'] && ! empty( $data['request_token'] ) && ! empty( $data['nonce'] ) ) { // ok:true as well as the fields (DeepSeek round 5)
+		$code = (int) wp_remote_retrieve_response_code( $resp );
+		if ( 200 === $code && is_array( $data ) && isset( $data['ok'] ) && true === $data['ok'] && ! empty( $data['request_token'] ) && ! empty( $data['nonce'] ) ) { // ok:true as well as the fields (DeepSeek round 5)
 			return array( 'ok' => true, 'request_token' => (string) $data['request_token'], 'nonce' => (string) $data['nonce'] );
 		}
-		return array( 'ok' => false, 'message' => is_array( $data ) && ! empty( $data['error'] ) ? (string) $data['error'] : __( 'Could not start connect.', 'devdome-analytics' ) );
+		/* translators: %d: HTTP status code. */
+		return array( 'ok' => false, 'code' => $code, 'message' => is_array( $data ) && ! empty( $data['error'] ) ? (string) $data['error'] : sprintf( __( 'DevDome answered HTTP %d without a reason.', 'devdome-analytics' ), $code ) );
 	}
 
 	/**
